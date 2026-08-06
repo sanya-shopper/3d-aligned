@@ -898,6 +898,7 @@ int aligned_follower_run(aligned_transport *t, aligned_source *local,
             }
 
             uint32_t sent = 0;
+            int saw_bye = 0;
             while (sent < frames) {
                 if (aligned_now() > deadline) {
                     rc = ALIGNED_ERR_TIMEOUT;
@@ -919,7 +920,11 @@ int aligned_follower_run(aligned_transport *t, aligned_source *local,
                     if (rc != ALIGNED_OK) {
                         break;
                     }
-                    if (ih.type == ALIGNED_MSG_STOP || ih.type == ALIGNED_MSG_BYE) {
+                    if (ih.type == ALIGNED_MSG_BYE) {
+                        saw_bye = 1;
+                        break;
+                    }
+                    if (ih.type == ALIGNED_MSG_STOP) {
                         break;
                     }
                 }
@@ -949,6 +954,15 @@ int aligned_follower_run(aligned_transport *t, aligned_source *local,
 
             aligned_source_stop(local);
             if (rc != ALIGNED_OK) {
+                break;
+            }
+            if (saw_bye) {
+                /*
+                 * The conductor gave up mid-trial.  Reporting a trial it is no
+                 * longer listening for would just leave us blocked on a
+                 * connection that is about to close.
+                 */
+                logf_if(cfg.verbose, "trial %u: conductor said goodbye\n", trial);
                 break;
             }
 

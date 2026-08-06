@@ -120,11 +120,19 @@ static int fd_wait(int fd, short events, int timeout_ms)
         if (timeout_ms >= 0) {
             aligned_ns remain = deadline - aligned_now();
             if (remain <= 0) {
-                return ALIGNED_ERR_TIMEOUT;
-            }
-            wait_ms = (int)(remain / ALIGNED_MS);
-            if (wait_ms == 0) {
-                wait_ms = 1;
+                /*
+                 * An expired (or zero) budget still gets one non-blocking
+                 * poll.  Returning TIMEOUT without looking would make
+                 * timeout_ms == 0 mean "never ready", which is not a poll at
+                 * all -- and that is exactly how the follower peeks for a
+                 * STOP between frames.
+                 */
+                wait_ms = 0;
+            } else {
+                wait_ms = (int)(remain / ALIGNED_MS);
+                if (wait_ms == 0) {
+                    wait_ms = 1;
+                }
             }
         }
         struct pollfd pfd;
@@ -142,7 +150,10 @@ static int fd_wait(int fd, short events, int timeout_ms)
             return ALIGNED_OK;
         }
         if (rc == 0) {
-            return ALIGNED_ERR_TIMEOUT;
+            if (timeout_ms >= 0 && aligned_now() >= deadline) {
+                return ALIGNED_ERR_TIMEOUT;
+            }
+            continue;
         }
         if (errno != EINTR) {
             return ALIGNED_ERR_IO;

@@ -233,8 +233,15 @@ static void test_transport_timeout_and_close(void)
     unsigned char c;
     CHECK_EQ_I(aligned_transport_recv(b, &c, 1, 30), ALIGNED_ERR_TIMEOUT);
     CHECK_EQ_I(aligned_transport_readable(b, 10), ALIGNED_ERR_TIMEOUT);
+    /*
+     * A zero timeout must mean "check now", not "never ready".  The follower
+     * peeks for a STOP this way between frames, so if this degenerated into
+     * an unconditional timeout the peek would silently never fire.
+     */
+    CHECK_EQ_I(aligned_transport_readable(b, 0), ALIGNED_ERR_TIMEOUT);
 
     CHECK_OK(aligned_transport_send(a, "x", 1, 1000));
+    CHECK_OK(aligned_transport_readable(b, 0));
     CHECK_OK(aligned_transport_readable(b, 1000));
     CHECK_OK(aligned_transport_recv(b, &c, 1, 1000));
     CHECK_EQ_I(c, 'x');
