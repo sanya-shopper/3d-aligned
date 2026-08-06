@@ -365,24 +365,55 @@ mismatched rates the phase sweeps *through* perfect alignment once per beat
 period, so each trial contains a burst of very tight pairs around the
 crossing. The arithmetic checks out exactly: the ±2 ms window is 4/33.3 = 12%
 of a period, and the run produced 47 tight pairs out of 386 = 12.2%. But
-`keep_all_trials = 0` discards four of the five crossings — the conductor
-keeps only the single best trial. **Aggregating tight pairs across trials
-would have yielded roughly 5x as many**, and that is precisely what the brief
-asked to maximise. Proposed, not yet built; see the open question below.
+`keep_all_trials = 0` discarded four of the five crossings — the conductor
+kept only the single best trial. **Aggregating across trials would have
+yielded roughly 5x as many**, and that is precisely what the brief asked to
+maximise. **Built the same day** — see the aggregation entry in the Decisions
+table.
 
 The clock machinery was never implicated: 273 µs best round trip, 20 µs fit
 residual, 386 of 387 MA frames paired.
 
 ### What is *not* verified
 
-- **The two-Mac run itself.** Never executed; no second machine here. The
-  transport is exercised over loopback TCP, not over a Thunderbolt bridge.
-- **Two real cameras together.** The AVFoundation shim is verified on one
-  camera on one machine. Whether two FaceTime cameras hold a stable relative
-  phase, and whether restarting a session actually re-seeds that phase, is the
-  central empirical assumption behind the retry loop and it is untested on
-  hardware. If sensors return to the same phase every time, more trials will
-  not help; this is called out in `docs/two-macs.md`.
-- **The calibration bias value.** The mechanism works and is tested; no real
-  strobe measurement has been made, so the correct per-machine constant is
-  unknown and defaults to zero.
+Updated after the first real two-Mac run, which did happen.
+
+- **A hardware run that produced a good result.** The run completed and the
+  whole path worked — link, handshake, clock agreement, capture on both sides,
+  streaming, storage, pairing, read-back — but it produced only 47 pairs
+  within 2 ms because MA's camera ran at 23.12 fps against MB's 29.99. No run
+  has yet been done with the two cameras at a matching rate, and none has been
+  done since cross-trial aggregation was added. **The next run is the one that
+  tests the thing this project is for.**
+- **Why the camera changes rate.** It flips between exactly 29.98 and
+  23.12 fps across process launches. Lighting was ruled out as the sole cause
+  (194 lux gave 23 fps; 149 lux gave 29.7). Reactions is enabled on this
+  machine and is an untested candidate. Now survivable rather than fatal,
+  since the aggregate collects across the sweep.
+- **Whether restarting a capture session re-seeds sensor phase.** The
+  assumption behind phase nudging. Untestable so far because the rate mismatch
+  swamps it: the phase was moving on its own. Only measurable once both
+  cameras hold the same rate.
+- **The calibration bias value.** The mechanism works and is tested; no strobe
+  measurement has been made, so the correct per-machine constant is unknown
+  and defaults to zero.
+- **Sustained throughput over the cable.** RTT was measured (0.851 ms min) but
+  not bandwidth; 640x480 NV12 at 30 fps needs 13.8 MB/s. The real run streamed
+  500 frames per trial without complaint, which is suggestive but was never
+  measured directly.
+- **Aggregation on real hardware.** Verified end to end with synthetic
+  cameras (150 pairs within 500 us collected across four trials, reservoir
+  displacing worse pairs, stopping on target). Never yet exercised against two
+  real cameras.
+
+## Where to pick up
+
+1. Get both cameras onto the same frame rate — try turning off Reactions and
+   the other video effects in Control Center on both machines, then
+   `camera_smoke` on each and compare the achieved rate. This is the one thing
+   blocking a good result.
+2. Re-run with a target rather than a trial count:
+   `./build/ba --want 400 --time-budget-sec 300`. Expect roughly 7-8 trials if
+   the ~12% tight yield persists, fewer if the rates now agree.
+3. `build/dist/` on MB is stale — `bb` and `camera_smoke` both changed. Re-copy
+   before the next run.
