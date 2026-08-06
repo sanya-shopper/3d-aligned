@@ -104,8 +104,8 @@ That produces, in `build/dist/`:
 
 | File | Size | What it is |
 |------|------|------------|
-| `bb` | 179 KB | the follower |
-| `camera_smoke` | 179 KB | verifies MB's camera before you commit to a run |
+| `bb` | ~229 KB | the follower |
+| `camera_smoke` | ~228 KB | verifies MB's camera before you commit to a run |
 
 Those two files are the entire contents of `build/dist/` — nothing else in
 there to sort through when you open it in Finder.
