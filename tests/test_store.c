@@ -307,6 +307,98 @@ static void test_reader_rejects_missing(void)
                ALIGNED_ERR_NOTFOUND);
 }
 
+/*
+ * The aggregate reservoir.  Its whole job is to end up holding the best N
+ * pairs offered across an arbitrary number of trials, without ever growing
+ * past the disk it reserved.
+ */
+static void agg_offer(aligned_aggregate *ag, uint32_t trial, uint64_t seq,
+                      aligned_ns a_ts, int64_t delta, int *accepted)
+{
+    unsigned char fa[16], fb[16];
+    memset(fa, (int)(seq & 0xFF), sizeof(fa));
+    memset(fb, (int)((seq + 128) & 0xFF), sizeof(fb));
+    aligned_frame_meta a = mk_meta(seq, a_ts, 16);
+    aligned_frame_meta b = mk_meta(seq + 1000, a_ts + delta, 16);
+    CHECK_OK(aligned_aggregate_add(ag, trial, &a, fa, &b, fb,
+                                   a_ts + delta - 7 * ALIGNED_S, delta, accepted));
+}
+
+static void test_aggregate_keeps_the_best(void)
+{
+    char dir[600];
+    snprintf(dir, sizeof(dir), "%s/agg", tmpdir);
+
+    aligned_aggregate *ag = NULL;
+    CHECK_OK(aligned_aggregate_open(dir, 16, 4, &ag));
+    CHECK_EQ_I(aligned_aggregate_count(ag), 0);
+    /* Nothing held yet, so nothing has to be displaced. */
+    CHECK(aligned_aggregate_worst(ag) == INT64_MAX);
+
+    int acc = 0;
+    /* Fill it with deliberately poor pairs. */
+    for (int i = 0; i < 4; i++) {
+        agg_offer(ag, 0, (uint64_t)i, (aligned_ns)i * ALIGNED_MS,
+                  (int64_t)(9000 - i * 1000), &acc);
+        CHECK_EQ_I(acc, 1);
+    }
+    CHECK_EQ_I(aligned_aggregate_count(ag), 4);
+    CHECK_EQ_I(aligned_aggregate_worst(ag), 9000);
+
+    /* A better pair from a later trial displaces the worst held one. */
+    agg_offer(ag, 1, 100, 10 * ALIGNED_MS, 50, &acc);
+    CHECK_EQ_I(acc, 1);
+    CHECK_EQ_I(aligned_aggregate_count(ag), 4);   /* capacity respected */
+    CHECK_EQ_I(aligned_aggregate_worst(ag), 8000);
+
+    /* A worse one is declined without disturbing anything. */
+    agg_offer(ag, 1, 101, 11 * ALIGNED_MS, 500000, &acc);
+    CHECK_EQ_I(acc, 0);
+    CHECK_EQ_I(aligned_aggregate_count(ag), 4);
+    CHECK_EQ_I(aligned_aggregate_worst(ag), 8000);
+
+    /* Tight counting is what a target is measured against. */
+    CHECK_EQ_I(aligned_aggregate_tight_count(ag, 100), 1);
+    CHECK_EQ_I(aligned_aggregate_tight_count(ag, 7500), 3);
+
+    double mean = 0;
+    int64_t maxa = 0;
+    aligned_aggregate_stats(ag, &mean, &maxa);
+    CHECK_EQ_I(maxa, 8000);
+
+    CHECK_OK(aligned_aggregate_finish(ag, ALIGNED_MS, 100));
+    aligned_aggregate_close(ag);
+
+    /* It must read back through the ordinary reader, in time order. */
+    aligned_reader *r = NULL;
+    CHECK_OK(aligned_reader_open(dir, &r));
+    CHECK_EQ_I(aligned_reader_count(r), 4);
+    aligned_pair_info prev, cur;
+    CHECK_OK(aligned_reader_info(r, 0, &prev));
+    for (size_t i = 1; i < aligned_reader_count(r); i++) {
+        CHECK_OK(aligned_reader_info(r, i, &cur));
+        CHECK(cur.a.capture_ts >= prev.a.capture_ts);
+        prev = cur;
+    }
+    /* Provenance survives: the displacing pair came from trial 1. */
+    int saw_trial1 = 0;
+    for (size_t i = 0; i < aligned_reader_count(r); i++) {
+        CHECK_OK(aligned_reader_info(r, i, &cur));
+        if (cur.trial == 1) {
+            saw_trial1 = 1;
+            CHECK_EQ_I(cur.delta_ns, 50);
+        }
+    }
+    CHECK(saw_trial1);
+
+    /* And the pixels still belong to the metadata they are filed under. */
+    unsigned char ga[16], gb[16];
+    CHECK_OK(aligned_reader_info(r, 0, &cur));
+    CHECK_OK(aligned_reader_load(r, 0, ga, sizeof(ga), gb, sizeof(gb)));
+    CHECK_EQ_I(ga[0], (int)(cur.a.seq & 0xFF));
+    aligned_reader_close(r);
+}
+
 int main(void)
 {
     tmp_setup();
@@ -318,6 +410,7 @@ int main(void)
     test_pairs_round_trip();
     test_reader_foreach();
     test_reader_rejects_missing();
+    test_aggregate_keeps_the_best();
     tmp_teardown();
     TEST_MAIN_END();
 }

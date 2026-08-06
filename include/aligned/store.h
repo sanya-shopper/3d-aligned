@@ -54,6 +54,8 @@ int    aligned_fstore_drop(aligned_fstore *fs, size_t index);
 int    aligned_fstore_read(aligned_fstore *fs, size_t index, void *buf, size_t cap);
 
 size_t aligned_fstore_count(const aligned_fstore *fs);      /* live entries */
+/* Entries ever appended, including dropped ones; entry indices run [0,this). */
+size_t aligned_fstore_entry_count(const aligned_fstore *fs);
 size_t aligned_fstore_capacity(const aligned_fstore *fs);
 size_t aligned_fstore_slot_bytes(const aligned_fstore *fs);
 int    aligned_fstore_meta(const aligned_fstore *fs, size_t index,
@@ -117,7 +119,58 @@ typedef struct {
     aligned_frame_meta b;              /* MB frame; capture_ts in MA's domain */
     aligned_ns         b_capture_ts_raw;  /* as MB originally stamped it */
     int64_t            delta_ns;       /* b - a, in MA's domain */
+    uint32_t           trial;          /* which trial produced this pair */
 } aligned_pair_info;
+
+/* ------------------------------------------------------- aggregate ----- */
+
+/*
+ * A run-level reservoir of the best pairs found across every trial.
+ *
+ * This exists because of how the hardware actually behaves.  When the two
+ * cameras settle on slightly different frame rates -- which they do, and which
+ * no API setting reliably prevents -- their relative phase sweeps through the
+ * whole frame period rather than sitting still.  Each trial therefore sweeps
+ * through perfect alignment once and yields a burst of very closely matched
+ * pairs around that crossing.  Keeping only the single best trial throws the
+ * other crossings away; collecting across trials is what actually maximises
+ * the count of near-simultaneous pairs.
+ *
+ * Capacity is fixed and space is reserved up front, exactly like a trial's
+ * slabs.  Once full, a new pair is admitted only by displacing the worst one
+ * currently held, so disk stays bounded no matter how long the run goes on
+ * and quality only ever improves.
+ *
+ * The result is written as an ordinary pairs directory, so aligned_reader
+ * consumes it with no special case.
+ */
+typedef struct aligned_aggregate aligned_aggregate;
+
+int aligned_aggregate_open(const char *dir, size_t slot_bytes, size_t capacity,
+                           aligned_aggregate **out);
+
+/*
+ * Offer a pair.  Accepted if there is room, or if it is tighter than the
+ * worst pair held.  *accepted (optional) reports which happened.  The frame
+ * bytes are copied, so the caller's buffers are free afterwards.
+ */
+int aligned_aggregate_add(aligned_aggregate *ag, uint32_t trial,
+                          const aligned_frame_meta *a, const void *a_data,
+                          const aligned_frame_meta *b, const void *b_data,
+                          aligned_ns b_raw_ts, int64_t delta_ns,
+                          int *accepted);
+
+size_t   aligned_aggregate_count(const aligned_aggregate *ag);
+/* How many held pairs are within `tight`; this is the number a target counts. */
+uint32_t aligned_aggregate_tight_count(const aligned_aggregate *ag, aligned_ns tight);
+void     aligned_aggregate_stats(const aligned_aggregate *ag,
+                                 double *mean_abs_ns, int64_t *max_abs_ns);
+/* Worst |delta| currently held; INT64_MAX when not yet full. */
+int64_t aligned_aggregate_worst(const aligned_aggregate *ag);
+/* Write pairs.csv and the manifests. Call once, at the end of the run. */
+int     aligned_aggregate_finish(aligned_aggregate *ag, aligned_ns eps,
+                                 aligned_ns tight);
+void    aligned_aggregate_close(aligned_aggregate *ag);
 
 int    aligned_reader_open(const char *trial_dir, aligned_reader **out);
 void   aligned_reader_close(aligned_reader *r);

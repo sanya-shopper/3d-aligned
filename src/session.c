@@ -37,6 +37,9 @@ void aligned_conductor_cfg_default(aligned_conductor_cfg *cfg)
     cfg->store_root       = "aligned-runs";
     cfg->frames_per_trial = 500;
     cfg->trials           = 3;
+    cfg->target_tight_pairs = 0;      /* no target; run the trials and stop */
+    cfg->time_budget_ns     = 0;
+    cfg->aggregate_capacity = 0;      /* derived below from frames and target */
     cfg->fps              = 30.0;
     cfg->width            = 640;
     cfg->height           = 480;
@@ -48,6 +51,17 @@ void aligned_conductor_cfg_default(aligned_conductor_cfg *cfg)
     cfg->clock_probes     = 24;
     cfg->keep_all_trials  = 0;
     cfg->verbose          = 1;
+}
+
+const char *aligned_stop_reason_name(int reason)
+{
+    switch (reason) {
+    case ALIGNED_STOP_TARGET_REACHED: return "target reached";
+    case ALIGNED_STOP_TRIALS_DONE:    return "trial limit reached";
+    case ALIGNED_STOP_TIME_BUDGET:    return "time budget exhausted";
+    case ALIGNED_STOP_ERROR:          return "stopped by an error";
+    default:                          return "unknown";
+    }
 }
 
 void aligned_follower_cfg_default(aligned_follower_cfg *cfg)
@@ -325,7 +339,15 @@ static int write_run_summary(const char *run_dir, const aligned_conductor_cfg *c
     fprintf(f, "aligned run summary\n");
     fprintf(f, "===================\n\n");
     fprintf(f, "frames requested per side : %u\n", cfg->frames_per_trial);
-    fprintf(f, "trials                    : %u\n", rep->trials_run);
+    fprintf(f, "trials run                : %u\n", rep->trials_run);
+    if (cfg->target_tight_pairs) {
+        fprintf(f, "target (tight pairs)      : %u\n", cfg->target_tight_pairs);
+    }
+    if (cfg->time_budget_ns > 0) {
+        fprintf(f, "time budget               : %.1f s\n",
+                (double)cfg->time_budget_ns / 1e9);
+    }
+    fprintf(f, "aggregate capacity        : %u pairs\n", cfg->aggregate_capacity);
     fprintf(f, "geometry                  : %ux%u %s @ %.3f fps\n",
             cfg->width, cfg->height, aligned_format_name(cfg->format), cfg->fps);
     fprintf(f, "pair window (eps)         : %lld ns\n", (long long)cfg->match_eps_ns);
@@ -350,12 +372,17 @@ static int write_run_summary(const char *run_dir, const aligned_conductor_cfg *c
                 tr->mean_abs_ns, (long long)tr->start_nudge_ns);
     }
 
-    fprintf(f, "\nbest trial                : %u\n", rep->best_trial);
-    fprintf(f, "matched pairs             : %u\n", rep->pairs);
-    fprintf(f, "pairs within tight        : %u\n", rep->pairs_tight);
-    fprintf(f, "mean |delta|              : %.0f ns\n", rep->mean_abs_ns);
-    fprintf(f, "max  |delta|              : %lld ns\n", (long long)rep->max_abs_ns);
-    fprintf(f, "pairs directory           : %s\n", rep->pairs_dir);
+    fprintf(f, "\naggregate across all trials\n");
+    fprintf(f, "  matched pairs kept      : %u\n", rep->pairs);
+    fprintf(f, "  within tight threshold  : %u\n", rep->pairs_tight);
+    fprintf(f, "  mean |delta|            : %.0f ns\n", rep->mean_abs_ns);
+    fprintf(f, "  max  |delta|            : %lld ns\n", (long long)rep->max_abs_ns);
+    fprintf(f, "  pairs directory         : %s\n", rep->pairs_dir);
+    fprintf(f, "\nrichest single trial      : %u\n", rep->best_trial);
+    fprintf(f, "stopped because           : %s\n",
+            aligned_stop_reason_name(rep->stop_reason));
+    fprintf(f, "elapsed                   : %.1f s\n",
+            (double)rep->elapsed_ns / 1e9);
 
     int rc = (ferror(f) || fclose(f) != 0) ? ALIGNED_ERR_IO : ALIGNED_OK;
     return rc;
@@ -370,8 +397,22 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
     }
 
     aligned_conductor_cfg cfg = *cfg_in;
-    if (cfg.frames_per_trial == 0 || cfg.trials == 0 || cfg.fps <= 0.0) {
+    if (cfg.frames_per_trial == 0 || cfg.fps <= 0.0) {
         return ALIGNED_ERR_INVAL;
+    }
+    /*
+     * Refuse a run with no way to end.  Silently substituting a limit would
+     * be worse: the caller would think they had asked for something they had
+     * not, and find out an hour later.
+     */
+    if (cfg.trials == 0 && cfg.target_tight_pairs == 0 && cfg.time_budget_ns <= 0) {
+        return ALIGNED_ERR_INVAL;
+    }
+    if (cfg.aggregate_capacity == 0) {
+        cfg.aggregate_capacity = cfg.frames_per_trial;
+        if (cfg.target_tight_pairs > cfg.aggregate_capacity) {
+            cfg.aggregate_capacity = cfg.target_tight_pairs;
+        }
     }
 
     aligned_ns period = (aligned_ns)((double)ALIGNED_S / cfg.fps);
@@ -421,8 +462,24 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
     }
     snprintf(out->run_dir, sizeof(out->run_dir), "%s", aligned_run_writer_dir(writer));
 
-    out->trials = calloc(cfg.trials, sizeof(*out->trials));
+    char agg_dir[ALIGNED_PATH_MAX];
+    snprintf(agg_dir, sizeof(agg_dir), "%s/pairs", out->run_dir);
+    aligned_aggregate *agg = NULL;
+    rc = aligned_aggregate_open(agg_dir, frame_bytes, cfg.aggregate_capacity, &agg);
+    if (rc != ALIGNED_OK) {
+        aligned_run_writer_close(writer);
+        return rc;
+    }
+    snprintf(out->pairs_dir, sizeof(out->pairs_dir), "%s", agg_dir);
+
+    /*
+     * Trial reports grow with the run when there is no fixed trial count, so
+     * the array cannot simply be sized to cfg.trials.
+     */
+    uint32_t trial_cap = cfg.trials ? cfg.trials : 16;
+    out->trials = calloc(trial_cap, sizeof(*out->trials));
     if (!out->trials) {
+        aligned_aggregate_close(agg);
         aligned_run_writer_close(writer);
         return ALIGNED_ERR_NOMEM;
     }
@@ -432,17 +489,48 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
     aligned_clock_model_init(&model);
 
     aligned_ns nudge = 0;
-    int best_score = -1;
-    uint32_t best_trial = 0;
-    int have_best = 0;
+    /* Tracked only so the report can say which trial happened to be richest;
+     * nothing selects on it any more -- the aggregate spans all of them. */
+    size_t best_tight = 0;
+    uint32_t agg_tight = 0;
 
-    for (uint32_t trial = 0; trial < cfg.trials; trial++) {
+    aligned_ns run_started = aligned_now();
+    int reached_target = 0;
+    out->stop_reason = ALIGNED_STOP_TRIALS_DONE;
+
+    for (uint32_t trial = 0; ; trial++) {
+        if (cfg.trials && trial >= cfg.trials) {
+            out->stop_reason = ALIGNED_STOP_TRIALS_DONE;
+            break;
+        }
+        if (cfg.time_budget_ns > 0 &&
+            aligned_now() - run_started >= cfg.time_budget_ns) {
+            out->stop_reason = ALIGNED_STOP_TIME_BUDGET;
+            break;
+        }
+        if (trial >= trial_cap) {
+            uint32_t ncap = trial_cap * 2;
+            aligned_trial_report *nt = realloc(out->trials, ncap * sizeof(*nt));
+            if (!nt) {
+                rc = ALIGNED_ERR_NOMEM;
+                goto done;
+            }
+            memset(nt + trial_cap, 0, (ncap - trial_cap) * sizeof(*nt));
+            out->trials = nt;
+            trial_cap = ncap;
+        }
+
         aligned_trial_report *tr = &out->trials[trial];
         tr->trial = trial;
         tr->start_nudge_ns = nudge;
 
-        logf_if(cfg.verbose, "\ntrial %u/%u (start nudge %+lld us)\n",
-                trial + 1, cfg.trials, (long long)(nudge / 1000));
+        if (cfg.trials) {
+            logf_if(cfg.verbose, "\ntrial %u/%u (start nudge %+lld us)\n",
+                    trial + 1, cfg.trials, (long long)(nudge / 1000));
+        } else {
+            logf_if(cfg.verbose, "\ntrial %u (start nudge %+lld us)\n",
+                    trial + 1, (long long)(nudge / 1000));
+        }
 
         /* --- clock, before ------------------------------------------- */
         rc = clock_round(t, cfg.clock_probes, &bag, cfg.verbose);
@@ -761,24 +849,62 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
                 m.mean_abs_ns / 1000.0, (long long)(phase / 1000));
 
         /*
-         * Score on the tight count first -- that is what the experiment is
-         * trying to maximise -- then on total pairs, then on mean error.
+         * Feed every pair into the run-level reservoir.  The reservoir keeps
+         * the best `aggregate_capacity` of them and displaces its own worst,
+         * so what survives is the best of the whole run rather than the best
+         * of any single trial.  This is the part that matters when the two
+         * cameras run at slightly different rates: each trial sweeps through
+         * alignment once, and each sweep contributes a different burst of
+         * tight pairs.
          */
-        int score = (int)m.n_tight * 100000 + (int)m.npairs;
-        if (score > best_score) {
-            if (have_best && !cfg.keep_all_trials) {
-                aligned_run_writer_drop_trial(writer, best_trial);
+        {
+            void *abuf = malloc(frame_bytes);
+            void *bbuf = malloc(frame_bytes);
+            uint32_t added = 0;
+            if (abuf && bbuf) {
+                for (size_t i = 0; i < m.npairs; i++) {
+                    size_t ai = ma_idx[m.pairs[i].ai];
+                    size_t bi = mb_idx[m.pairs[i].bi];
+                    aligned_frame_meta am, bm;
+                    if (aligned_fstore_meta(fs_ma, ai, &am) != ALIGNED_OK ||
+                        aligned_fstore_meta(fs_mb, bi, &bm) != ALIGNED_OK) {
+                        continue;
+                    }
+                    /* Cheap rejection before paying for two slab reads. */
+                    int64_t d = m.pairs[i].delta_ns < 0
+                              ? -m.pairs[i].delta_ns : m.pairs[i].delta_ns;
+                    if (d >= aligned_aggregate_worst(agg)) {
+                        continue;
+                    }
+                    if (aligned_fstore_read(fs_ma, ai, abuf, frame_bytes) != ALIGNED_OK ||
+                        aligned_fstore_read(fs_mb, bi, bbuf, frame_bytes) != ALIGNED_OK) {
+                        continue;
+                    }
+                    int accepted = 0;
+                    aligned_aggregate_add(agg, trial, &am, abuf, &bm, bbuf,
+                                          mb_raw_sorted[m.pairs[i].bi],
+                                          m.pairs[i].delta_ns, &accepted);
+                    added += (uint32_t)accepted;
+                }
             }
-            best_score  = score;
-            best_trial  = trial;
-            have_best   = 1;
-            out->pairs        = (uint32_t)m.npairs;
-            out->pairs_tight  = (uint32_t)m.n_tight;
-            out->mean_abs_ns  = m.mean_abs_ns;
-            out->max_abs_ns   = m.max_abs_ns;
-            out->best_trial   = trial;
-            snprintf(out->pairs_dir, sizeof(out->pairs_dir), "%s", trial_dir);
-        } else if (!cfg.keep_all_trials) {
+            free(abuf);
+            free(bbuf);
+
+            agg_tight = aligned_aggregate_tight_count(agg, cfg.tight_ns);
+
+            logf_if(cfg.verbose,
+                    "  aggregate: +%u kept, %zu held, %u within %lld us\n",
+                    added, aligned_aggregate_count(agg), agg_tight,
+                    (long long)(cfg.tight_ns / 1000));
+        }
+
+        if (m.n_tight > best_tight) {
+            best_tight = m.n_tight;
+            out->best_trial = trial;
+        }
+
+        if (!cfg.keep_all_trials) {
+            /* The pairs worth keeping are already in the aggregate. */
             aligned_run_writer_drop_trial(writer, trial);
         }
 
@@ -786,8 +912,10 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
          * Aim the next trial.  Two free-running sensors cannot be told to
          * change phase, but restarting a capture session re-seeds it, so
          * shifting the commanded start by the residual we just measured is a
-         * guided search rather than a servo.  It converges when it converges;
-         * the best trial is kept regardless.
+         * guided search rather than a servo.  When the two cameras also
+         * disagree on rate this cannot converge at all -- the phase is moving
+         * on its own -- which is why the aggregate, not the nudge, is what
+         * actually accumulates good pairs.
          */
         nudge -= phase;
         if (nudge > period / 2) {
@@ -798,6 +926,10 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
 
         aligned_match_result_free(&m);
         free(ma_ts); free(ma_idx); free(mb_ts); free(mb_idx); free(mb_raw_sorted);
+
+        if (cfg.target_tight_pairs && agg_tight >= cfg.target_tight_pairs) {
+            reached_target = 1;
+        }
 
 trial_cleanup:
         free(raws.raw);
@@ -811,11 +943,30 @@ trial_cleanup:
         if (rc != ALIGNED_OK) {
             goto done;
         }
+        if (reached_target) {
+            out->stop_reason = ALIGNED_STOP_TARGET_REACHED;
+            break;
+        }
     }
 
 done:
     out->clock = model;
+    out->elapsed_ns = aligned_now() - run_started;
+    if (rc != ALIGNED_OK) {
+        out->stop_reason = ALIGNED_STOP_ERROR;
+    }
     aligned_proto_write(t, ALIGNED_MSG_BYE, NULL, 0, CTRL_TIMEOUT_MS);
+
+    /*
+     * Report the aggregate, not any single trial: it is what the caller
+     * consumes and it is the answer to "how many near-simultaneous pairs did
+     * this run collect".
+     */
+    aligned_aggregate_finish(agg, cfg.match_eps_ns, cfg.tight_ns);
+    out->pairs       = (uint32_t)aligned_aggregate_count(agg);
+    out->pairs_tight = aligned_aggregate_tight_count(agg, cfg.tight_ns);
+    aligned_aggregate_stats(agg, &out->mean_abs_ns, &out->max_abs_ns);
+    aligned_aggregate_close(agg);
 
     if (out->trials_run > 0) {
         write_run_summary(out->run_dir, &cfg, out);

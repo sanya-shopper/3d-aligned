@@ -28,7 +28,30 @@ extern "C" {
 typedef struct {
     const char *store_root;      /* where run directories are created */
     uint32_t    frames_per_trial;
+
+    /*
+     * Three independent ways to stop, whichever comes first.  At least one
+     * must be set, or the run would never end.
+     *
+     *   trials            maximum number of trials; 0 means no limit
+     *   target_tight_pairs stop as soon as the aggregate holds this many pairs
+     *                     within tight_ns; 0 means no target
+     *   time_budget_ns    wall-clock cap on the whole run; 0 means no cap
+     *
+     * Asking for a number of pairs is usually what a caller actually wants:
+     * how long it takes to collect them depends on how far apart the two
+     * cameras' frame rates drift, which is not knowable in advance.
+     */
     uint32_t    trials;
+    uint32_t    target_tight_pairs;
+    aligned_ns  time_budget_ns;
+
+    /*
+     * The run-level reservoir of best pairs.  capacity 0 means "enough for
+     * one trial, or the target, whichever is larger".  Space is reserved up
+     * front, so this is also the run's disk budget for kept frames.
+     */
+    uint32_t    aggregate_capacity;
     double      fps;
     uint32_t    width, height, format;
 
@@ -76,9 +99,24 @@ typedef struct {
     char       dir[ALIGNED_PATH_MAX];
 } aligned_trial_report;
 
+/* Why the trial loop stopped. */
+enum {
+    ALIGNED_STOP_TARGET_REACHED = 0,
+    ALIGNED_STOP_TRIALS_DONE,
+    ALIGNED_STOP_TIME_BUDGET,
+    ALIGNED_STOP_ERROR
+};
+const char *aligned_stop_reason_name(int reason);
+
 typedef struct {
     char                  run_dir[ALIGNED_PATH_MAX];   /* the run root */
-    char                  pairs_dir[ALIGNED_PATH_MAX]; /* best trial: report this */
+    /*
+     * The aggregate: the best pairs collected across every trial, and what a
+     * caller should actually consume.  Open it with aligned_reader_open().
+     */
+    char                  pairs_dir[ALIGNED_PATH_MAX];
+    int                   stop_reason;
+    aligned_ns            elapsed_ns;
     uint32_t              trials_run;
     uint32_t              best_trial;
     uint32_t              pairs;        /* pairs in the best trial */

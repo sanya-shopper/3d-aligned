@@ -318,6 +318,7 @@ int aligned_fstore_read(aligned_fstore *fs, size_t index, void *buf, size_t cap)
 }
 
 size_t aligned_fstore_count(const aligned_fstore *fs)      { return fs ? fs->nlive : 0; }
+size_t aligned_fstore_entry_count(const aligned_fstore *fs){ return fs ? fs->nentries : 0; }
 size_t aligned_fstore_capacity(const aligned_fstore *fs)   { return fs ? fs->capacity : 0; }
 size_t aligned_fstore_slot_bytes(const aligned_fstore *fs) { return fs ? fs->slot_bytes : 0; }
 
@@ -602,7 +603,7 @@ int aligned_run_write_pairs(const char *trial_dir,
             m->mean_abs_ns, (long long)m->max_abs_ns);
     fprintf(f, "index,ma_slot,mb_slot,ma_seq,mb_seq,ma_capture_ns,"
                "mb_capture_ns_ma_domain,mb_capture_ns_raw,delta_ns,"
-               "ma_arrival_ns,mb_arrival_ns,bytes\n");
+               "ma_arrival_ns,mb_arrival_ns,bytes,trial\n");
 
     int rc = ALIGNED_OK;
     for (size_t i = 0; i < m->npairs; i++) {
@@ -621,7 +622,7 @@ int aligned_run_write_pairs(const char *trial_dir,
             rc = ALIGNED_ERR_NOTFOUND;
             break;
         }
-        fprintf(f, "%zu,%zu,%zu,%llu,%llu,%lld,%lld,%lld,%lld,%lld,%lld,%u\n",
+        fprintf(f, "%zu,%zu,%zu,%llu,%llu,%lld,%lld,%lld,%lld,%lld,%lld,%u,%u\n",
                 i, a_slot, b_slot,
                 (unsigned long long)am.seq, (unsigned long long)bm.seq,
                 (long long)am.capture_ts,
@@ -629,7 +630,7 @@ int aligned_run_write_pairs(const char *trial_dir,
                 (long long)(mb_raw_ts ? mb_raw_ts[m->pairs[i].bi] : bm.capture_ts),
                 (long long)m->pairs[i].delta_ns,
                 (long long)am.arrival_ts, (long long)bm.arrival_ts,
-                am.bytes);
+                am.bytes, 0u);
     }
 
     if (ferror(f)) {
@@ -738,10 +739,15 @@ int aligned_reader_open(const char *trial_dir, aligned_reader **out)
         long long a_cap_ns = 0, b_cap_ns = 0, b_raw_ns = 0, delta = 0;
         long long a_arr = 0, b_arr = 0;
         unsigned bytes = 0;
-        int n = sscanf(line, "%llu,%llu,%llu,%llu,%llu,%lld,%lld,%lld,%lld,%lld,%lld,%u",
+        unsigned trial = 0;
+        int n = sscanf(line,
+                       "%llu,%llu,%llu,%llu,%llu,%lld,%lld,%lld,%lld,%lld,%lld,%u,%u",
                        &idx, &a_slot, &b_slot, &a_seq, &b_seq,
-                       &a_cap_ns, &b_cap_ns, &b_raw_ns, &delta, &a_arr, &b_arr, &bytes);
-        if (n != 12) {
+                       &a_cap_ns, &b_cap_ns, &b_raw_ns, &delta, &a_arr, &b_arr,
+                       &bytes, &trial);
+        /* 12 columns is the original layout, before pairs carried the trial
+         * they came from; still readable, with trial left at 0. */
+        if (n != 13 && n != 12) {
             rc = ALIGNED_ERR_PROTO;
             break;
         }
@@ -775,6 +781,7 @@ int aligned_reader_open(const char *trial_dir, aligned_reader **out)
         rec->info.b.arrival_ts = b_arr;
         rec->info.b_capture_ts_raw = b_raw_ns;
         rec->info.delta_ns     = delta;
+        rec->info.trial        = trial;
         r->nrecs++;
     }
     if (ferror(f)) {
@@ -894,4 +901,290 @@ int aligned_reader_foreach(aligned_reader *r, aligned_pair_fn fn, void *user)
         }
     }
     return ALIGNED_OK;
+}
+
+/* ------------------------------------------------------------ aggregate */
+
+typedef struct {
+    size_t     ma_index;     /* entry index in the aggregate's own stores */
+    size_t     mb_index;
+    aligned_ns a_ts;         /* MA capture instant; the sort key */
+    aligned_ns b_raw;
+    int64_t    delta;
+    uint32_t   trial;
+} agg_rec;
+
+struct aligned_aggregate {
+    aligned_fstore *ma;
+    aligned_fstore *mb;
+    agg_rec        *recs;
+    size_t          n;
+    size_t          capacity;
+    char            dir[ALIGNED_PATH_MAX];
+};
+
+int aligned_aggregate_open(const char *dir, size_t slot_bytes, size_t capacity,
+                           aligned_aggregate **out)
+{
+    if (!dir || !out || slot_bytes == 0 || capacity == 0) {
+        return ALIGNED_ERR_INVAL;
+    }
+    aligned_aggregate *ag = calloc(1, sizeof(*ag));
+    if (!ag) {
+        return ALIGNED_ERR_NOMEM;
+    }
+    ag->capacity = capacity;
+    ag->recs = calloc(capacity, sizeof(*ag->recs));
+    if (!ag->recs) {
+        free(ag);
+        return ALIGNED_ERR_NOMEM;
+    }
+    snprintf(ag->dir, sizeof(ag->dir), "%s", dir);
+
+    int rc = aligned_fstore_create(dir, "ma", slot_bytes, capacity, &ag->ma);
+    if (rc == ALIGNED_OK) {
+        rc = aligned_fstore_create(dir, "mb", slot_bytes, capacity, &ag->mb);
+    }
+    if (rc != ALIGNED_OK) {
+        aligned_fstore_close(ag->ma);
+        free(ag->recs);
+        free(ag);
+        return rc;
+    }
+    *out = ag;
+    return ALIGNED_OK;
+}
+
+static size_t agg_worst_index(const aligned_aggregate *ag)
+{
+    size_t worst = 0;
+    int64_t worst_abs = -1;
+    for (size_t i = 0; i < ag->n; i++) {
+        int64_t d = ag->recs[i].delta < 0 ? -ag->recs[i].delta : ag->recs[i].delta;
+        if (d > worst_abs) {
+            worst_abs = d;
+            worst = i;
+        }
+    }
+    return worst;
+}
+
+int64_t aligned_aggregate_worst(const aligned_aggregate *ag)
+{
+    if (!ag || ag->n < ag->capacity) {
+        return INT64_MAX;   /* still room; nothing has to be displaced */
+    }
+    size_t w = agg_worst_index(ag);
+    int64_t d = ag->recs[w].delta;
+    return d < 0 ? -d : d;
+}
+
+int aligned_aggregate_add(aligned_aggregate *ag, uint32_t trial,
+                          const aligned_frame_meta *a, const void *a_data,
+                          const aligned_frame_meta *b, const void *b_data,
+                          aligned_ns b_raw_ts, int64_t delta_ns,
+                          int *accepted)
+{
+    if (!ag || !a || !b || !a_data || !b_data) {
+        return ALIGNED_ERR_INVAL;
+    }
+    if (accepted) {
+        *accepted = 0;
+    }
+
+    int64_t mine = delta_ns < 0 ? -delta_ns : delta_ns;
+
+    if (ag->n == ag->capacity) {
+        size_t w = agg_worst_index(ag);
+        int64_t worst = ag->recs[w].delta < 0 ? -ag->recs[w].delta : ag->recs[w].delta;
+        if (mine >= worst) {
+            return ALIGNED_OK;   /* not an improvement; decline politely */
+        }
+        /*
+         * Displace the worst.  Dropping returns both slots to the free list,
+         * so the put() calls below reuse them and the slab never grows past
+         * the capacity that was reserved at open time.
+         */
+        aligned_fstore_drop(ag->ma, ag->recs[w].ma_index);
+        aligned_fstore_drop(ag->mb, ag->recs[w].mb_index);
+        ag->recs[w] = ag->recs[ag->n - 1];
+        ag->n--;
+    }
+
+    size_t before_ma = 0, before_mb = 0;
+    int rc = aligned_fstore_put(ag->ma, a, a_data, a->bytes, &before_ma);
+    if (rc != ALIGNED_OK) {
+        return rc;
+    }
+    rc = aligned_fstore_put(ag->mb, b, b_data, b->bytes, &before_mb);
+    if (rc != ALIGNED_OK) {
+        return rc;
+    }
+
+    /* put() appends, so the new entry is the last one in each store. */
+    agg_rec *r = &ag->recs[ag->n++];
+    r->ma_index = aligned_fstore_entry_count(ag->ma) - 1;
+    r->mb_index = aligned_fstore_entry_count(ag->mb) - 1;
+    r->a_ts     = a->capture_ts;
+    r->b_raw    = b_raw_ts;
+    r->delta    = delta_ns;
+    r->trial    = trial;
+
+    if (accepted) {
+        *accepted = 1;
+    }
+    return ALIGNED_OK;
+}
+
+size_t aligned_aggregate_count(const aligned_aggregate *ag)
+{
+    return ag ? ag->n : 0;
+}
+
+uint32_t aligned_aggregate_tight_count(const aligned_aggregate *ag, aligned_ns tight)
+{
+    if (!ag || tight <= 0) {
+        return 0;
+    }
+    uint32_t n = 0;
+    for (size_t i = 0; i < ag->n; i++) {
+        int64_t d = ag->recs[i].delta < 0 ? -ag->recs[i].delta : ag->recs[i].delta;
+        if (d <= (int64_t)tight) {
+            n++;
+        }
+    }
+    return n;
+}
+
+void aligned_aggregate_stats(const aligned_aggregate *ag,
+                             double *mean_abs_ns, int64_t *max_abs_ns)
+{
+    double total = 0;
+    int64_t maxa = 0;
+    if (ag) {
+        for (size_t i = 0; i < ag->n; i++) {
+            int64_t d = ag->recs[i].delta < 0 ? -ag->recs[i].delta : ag->recs[i].delta;
+            total += (double)d;
+            if (d > maxa) {
+                maxa = d;
+            }
+        }
+    }
+    if (mean_abs_ns) {
+        *mean_abs_ns = (ag && ag->n) ? total / (double)ag->n : 0.0;
+    }
+    if (max_abs_ns) {
+        *max_abs_ns = maxa;
+    }
+}
+
+/*
+ * The MA capture instant is kept in the record rather than looked up, so this
+ * is a plain qsort comparator.  qsort_r would need a context pointer, and its
+ * argument order differs between BSD and glibc -- not something to inflict on
+ * a library that claims to be portable.
+ */
+static int agg_rec_by_time(const void *pa, const void *pb)
+{
+    const agg_rec *a = pa, *b = pb;
+    if (a->a_ts != b->a_ts) {
+        return (a->a_ts > b->a_ts) - (a->a_ts < b->a_ts);
+    }
+    return (a->delta > b->delta) - (a->delta < b->delta);
+}
+
+int aligned_aggregate_finish(aligned_aggregate *ag, aligned_ns eps, aligned_ns tight)
+{
+    if (!ag) {
+        return ALIGNED_ERR_INVAL;
+    }
+
+    /* Chronological order, so a consumer walking the pairs sees time move
+     * forward even though they were collected across separate trials. */
+    qsort(ag->recs, ag->n, sizeof(*ag->recs), agg_rec_by_time);
+
+    char path[ALIGNED_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/pairs.csv", ag->dir);
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        return ALIGNED_ERR_IO;
+    }
+
+    size_t n_tight = 0;
+    int64_t total = 0, maxa = 0;
+    for (size_t i = 0; i < ag->n; i++) {
+        int64_t d = ag->recs[i].delta < 0 ? -ag->recs[i].delta : ag->recs[i].delta;
+        total += d;
+        if (d > maxa) {
+            maxa = d;
+        }
+        if (tight > 0 && d <= tight) {
+            n_tight++;
+        }
+    }
+
+    aligned_frame_meta probe;
+    uint32_t w = 0, h = 0, fmt = 0;
+    if (ag->n && aligned_fstore_meta(ag->ma, ag->recs[0].ma_index, &probe) == ALIGNED_OK) {
+        w = probe.width;
+        h = probe.height;
+        fmt = probe.format;
+    }
+
+    fprintf(f, "# aligned-pairs 1\n");
+    fprintf(f, "# aggregate of the best pairs across every trial in this run\n");
+    fprintf(f, "# pairs=%zu tight=%zu eps_ns=%lld tight_ns=%lld\n",
+            ag->n, n_tight, (long long)eps, (long long)tight);
+    fprintf(f, "# slot_bytes=%zu width=%u height=%u format=%s\n",
+            aligned_fstore_slot_bytes(ag->ma), w, h, aligned_format_name(fmt));
+    fprintf(f, "# mean_abs_ns=%.1f max_abs_ns=%lld\n",
+            ag->n ? (double)total / (double)ag->n : 0.0, (long long)maxa);
+    fprintf(f, "index,ma_slot,mb_slot,ma_seq,mb_seq,ma_capture_ns,"
+               "mb_capture_ns_ma_domain,mb_capture_ns_raw,delta_ns,"
+               "ma_arrival_ns,mb_arrival_ns,bytes,trial\n");
+
+    int rc = ALIGNED_OK;
+    for (size_t i = 0; i < ag->n; i++) {
+        const agg_rec *r = &ag->recs[i];
+        aligned_frame_meta am, bm;
+        size_t a_slot = 0, b_slot = 0;
+        if (aligned_fstore_meta(ag->ma, r->ma_index, &am) != ALIGNED_OK ||
+            aligned_fstore_meta(ag->mb, r->mb_index, &bm) != ALIGNED_OK ||
+            aligned_fstore_slot(ag->ma, r->ma_index, &a_slot) != ALIGNED_OK ||
+            aligned_fstore_slot(ag->mb, r->mb_index, &b_slot) != ALIGNED_OK) {
+            rc = ALIGNED_ERR_NOTFOUND;
+            break;
+        }
+        fprintf(f, "%zu,%zu,%zu,%llu,%llu,%lld,%lld,%lld,%lld,%lld,%lld,%u,%u\n",
+                i, a_slot, b_slot,
+                (unsigned long long)am.seq, (unsigned long long)bm.seq,
+                (long long)am.capture_ts, (long long)bm.capture_ts,
+                (long long)r->b_raw, (long long)r->delta,
+                (long long)am.arrival_ts, (long long)bm.arrival_ts,
+                am.bytes, r->trial);
+    }
+    if (ferror(f)) {
+        rc = ALIGNED_ERR_IO;
+    }
+    if (fclose(f) != 0 && rc == ALIGNED_OK) {
+        rc = ALIGNED_ERR_IO;
+    }
+
+    snprintf(path, sizeof(path), "%s/frames_ma.csv", ag->dir);
+    aligned_fstore_write_manifest(ag->ma, path, "aggregate; MA's own clock");
+    snprintf(path, sizeof(path), "%s/frames_mb.csv", ag->dir);
+    aligned_fstore_write_manifest(ag->mb, path,
+        "aggregate; capture_ns mapped into MA's clock domain");
+    return rc;
+}
+
+void aligned_aggregate_close(aligned_aggregate *ag)
+{
+    if (!ag) {
+        return;
+    }
+    aligned_fstore_close(ag->ma);
+    aligned_fstore_close(ag->mb);
+    free(ag->recs);
+    free(ag);
 }

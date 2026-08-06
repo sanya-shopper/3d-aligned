@@ -27,7 +27,12 @@ static void usage(FILE *f, const char *argv0)
 "experiment:\n"
 "  --root DIR             where run directories go (default aligned-runs)\n"
 "  --frames N             frames per side per trial (default 500)\n"
-"  --trials N             how many times to repeat (default 3)\n"
+"  --trials N             maximum trials; 0 for no limit (default 3)\n"
+"  --want N               stop once N pairs within --tight-us have been\n"
+"                         collected across all trials\n"
+"  --time-budget-sec N    stop after N seconds regardless\n"
+"  --keep N               how many pairs the run keeps at most; this is the\n"
+"                         disk budget (default: max of --frames and --want)\n"
 "  --eps-us US            pair window; beyond this is not a pair (default: half a frame)\n"
 "  --tight-us US          the 'very closely matched' bar (default 2000)\n"
 "  --cull-us US           drop MB frames this far from any MA frame (default: one frame)\n"
@@ -83,7 +88,10 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--wait-sec") == 0)   { VAL(); if (app_parse_i64(argv[++i], &wait_sec)) return 2; }
         else if (strcmp(a, "--root") == 0)       { VAL(); cfg.store_root = argv[++i]; }
         else if (strcmp(a, "--frames") == 0)     { VAL(); if (app_parse_i64(argv[++i], &n) || n <= 0) return 2; cfg.frames_per_trial = (uint32_t)n; }
-        else if (strcmp(a, "--trials") == 0)     { VAL(); if (app_parse_i64(argv[++i], &n) || n <= 0) return 2; cfg.trials = (uint32_t)n; }
+        else if (strcmp(a, "--trials") == 0)     { VAL(); if (app_parse_i64(argv[++i], &n) || n < 0) return 2; cfg.trials = (uint32_t)n; }
+        else if (strcmp(a, "--want") == 0)       { VAL(); if (app_parse_i64(argv[++i], &n) || n < 0) return 2; cfg.target_tight_pairs = (uint32_t)n; }
+        else if (strcmp(a, "--time-budget-sec") == 0) { VAL(); if (app_parse_i64(argv[++i], &n) || n < 0) return 2; cfg.time_budget_ns = (aligned_ns)n * ALIGNED_S; }
+        else if (strcmp(a, "--keep") == 0)       { VAL(); if (app_parse_i64(argv[++i], &n) || n <= 0) return 2; cfg.aggregate_capacity = (uint32_t)n; }
         else if (strcmp(a, "--eps-us") == 0)     { VAL(); if (app_parse_i64(argv[++i], &n) || n < 0) return 2; cfg.match_eps_ns = (aligned_ns)n * 1000; }
         else if (strcmp(a, "--tight-us") == 0)   { VAL(); if (app_parse_i64(argv[++i], &n) || n < 0) return 2; cfg.tight_ns = (aligned_ns)n * 1000; }
         else if (strcmp(a, "--cull-us") == 0)    { VAL(); if (app_parse_i64(argv[++i], &n) || n < 0) return 2; cfg.cull_ns = (aligned_ns)n * 1000; }
@@ -152,8 +160,19 @@ int main(int argc, char **argv)
                (long long)(cfg.tight_ns / 1000), rep.pairs_tight);
         printf("mean |delta|            : %.1f us\n", rep.mean_abs_ns / 1000.0);
         printf("max  |delta|            : %.1f us\n", rep.max_abs_ns / 1000.0);
-        printf("best of                 : %u trial(s)\n", rep.trials_run);
+        printf("collected over          : %u trial(s) in %.1f s\n",
+               rep.trials_run, (double)rep.elapsed_ns / 1e9);
+        printf("stopped because         : %s\n",
+               aligned_stop_reason_name(rep.stop_reason));
         printf("run directory           : %s\n", rep.run_dir);
+
+        if (cfg.target_tight_pairs && rep.pairs_tight < cfg.target_tight_pairs) {
+            printf("\nNOTE: asked for %u pairs within %lld us and collected %u.\n",
+                   cfg.target_tight_pairs, (long long)(cfg.tight_ns / 1000),
+                   rep.pairs_tight);
+            printf("      Check the per-trial frame rates in run.txt -- if the two\n");
+            printf("      cameras disagree, more trials will help but slowly.\n");
+        }
     }
     if (rc != ALIGNED_OK) {
         fprintf(stderr, "run ended early: %s\n", aligned_strstatus(rc));

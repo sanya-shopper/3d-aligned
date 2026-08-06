@@ -235,10 +235,16 @@ static void test_full_run(void)
     CHECK(rep.trials[1].pairs_tight > rep.trials[0].pairs_tight);
     CHECK(rep.trials[1].mean_abs_ns < rep.trials[0].mean_abs_ns);
 
-    /* The best trial is the one reported, and it is the better one. */
+    /*
+     * The reported directory is the run-level aggregate, not any one trial,
+     * and it must hold at least as many tight pairs as the best single trial
+     * -- collecting across trials can only add.
+     */
+    CHECK(strstr(rep.pairs_dir, "/pairs") != NULL);
     CHECK_EQ_I(rep.best_trial, 1);
-    CHECK_EQ_I(rep.pairs_tight, rep.trials[1].pairs_tight);
-    CHECK(strstr(rep.pairs_dir, "trial-001") != NULL);
+    CHECK(rep.pairs_tight >= rep.trials[1].pairs_tight);
+    CHECK_EQ_I(rep.stop_reason, ALIGNED_STOP_TRIALS_DONE);
+    CHECK(rep.elapsed_ns > 0);
 
     verify_pairs_on_disk(rep.pairs_dir, rep.pairs);
 
@@ -252,8 +258,9 @@ static void test_full_run(void)
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         buf[n] = '\0';
         fclose(f);
-        CHECK(strstr(buf, "trial-001") != NULL);
-        CHECK(strstr(buf, "matched pairs") != NULL);
+        CHECK(strstr(buf, "aggregate across all trials") != NULL);
+        CHECK(strstr(buf, "matched pairs kept") != NULL);
+        CHECK(strstr(buf, "stopped because") != NULL);
     }
 
     aligned_run_report_free(&rep);
@@ -435,13 +442,115 @@ static void test_local_geometry_mismatch(void)
     aligned_transport_free(b);
 }
 
+/*
+ * A caller that asks for a number of pairs rather than a number of trials.
+ * The loop must stop as soon as the aggregate holds them, and say why.
+ */
+static void test_target_stops_early(void)
+{
+    int lfd = -1;
+    CHECK_OK(aligned_tcp_listen("127.0.0.1", 0, &lfd));
+    uint16_t port = 0;
+    CHECK_OK(aligned_tcp_listener_port(lfd, &port));
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(lfd);
+        aligned_clock_set_simulation(555000000LL, 0.0);
+        aligned_source *src = NULL;
+        if (make_synth(&src, 0, 0.0) != ALIGNED_OK) {
+            _exit(3);
+        }
+        aligned_transport *t = NULL;
+        if (aligned_tcp_connect("127.0.0.1", port, 5000, &t) != ALIGNED_OK) {
+            _exit(4);
+        }
+        aligned_follower_cfg fcfg;
+        aligned_follower_cfg_default(&fcfg);
+        fcfg.verbose = 0;
+        int rc = aligned_follower_run(t, src, &fcfg);
+        aligned_transport_free(t);
+        aligned_source_free(src);
+        _exit(rc == ALIGNED_OK ? 0 : 5);
+    }
+
+    aligned_transport *t = NULL;
+    CHECK_OK(aligned_tcp_accept(lfd, 10000, &t));
+    aligned_tcp_close_listener(lfd);
+    aligned_source *src = NULL;
+    CHECK_OK(make_synth(&src, 0, 0.0));
+
+    aligned_conductor_cfg cfg;
+    aligned_conductor_cfg_default(&cfg);
+    cfg.store_root         = tmpdir;
+    cfg.frames_per_trial   = FRAMES;
+    cfg.trials             = 20;      /* a ceiling we should never reach */
+    cfg.target_tight_pairs = 10;
+    cfg.fps    = FPS;
+    cfg.width  = W; cfg.height = H; cfg.format = ALIGNED_FMT_NV12;
+    cfg.tight_ns  = 2 * ALIGNED_MS;
+    cfg.warmup_ns = 200 * ALIGNED_MS;
+    cfg.clock_probes = 12;
+    cfg.verbose = 0;
+
+    aligned_run_report rep;
+    int rc = aligned_conductor_run(t, src, &cfg, &rep);
+    CHECK_OK(rc);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    if (rc == ALIGNED_OK) {
+        CHECK_EQ_I(rep.stop_reason, ALIGNED_STOP_TARGET_REACHED);
+        CHECK(rep.pairs_tight >= cfg.target_tight_pairs);
+        /* Both cameras are in phase here, so one trial should suffice. */
+        CHECK(rep.trials_run < cfg.trials);
+        verify_pairs_on_disk(rep.pairs_dir, rep.pairs);
+    }
+
+    aligned_run_report_free(&rep);
+    aligned_transport_free(t);
+    aligned_source_free(src);
+}
+
+/* A run with no stopping condition at all must be refused, not run forever. */
+static void test_unbounded_run_refused(void)
+{
+    aligned_transport *a = NULL, *b = NULL;
+    CHECK_OK(aligned_pipe_pair(&a, &b));
+    aligned_synth_cfg scfg;
+    aligned_synth_cfg_default(&scfg);
+    scfg.width = W; scfg.height = H; scfg.fps = FPS; scfg.realtime = 0;
+    aligned_source *local = NULL;
+    CHECK_OK(aligned_synth_source_new(&scfg, &local));
+
+    aligned_conductor_cfg cfg;
+    aligned_conductor_cfg_default(&cfg);
+    cfg.store_root = tmpdir;
+    cfg.width = W; cfg.height = H; cfg.fps = FPS;
+    cfg.trials = 0;
+    cfg.target_tight_pairs = 0;
+    cfg.time_budget_ns = 0;
+    cfg.verbose = 0;
+
+    aligned_run_report rep;
+    CHECK_EQ_I(aligned_conductor_run(a, local, &cfg, &rep), ALIGNED_ERR_INVAL);
+
+    aligned_source_free(local);
+    aligned_transport_free(a);
+    aligned_transport_free(b);
+}
+
 int main(void)
 {
     tmp_setup();
+    test_unbounded_run_refused();
     test_local_geometry_mismatch();
     test_handshake_rejects_mismatch();
     test_full_run();
     test_run_with_drops();
+    test_target_stops_early();
     tmp_teardown();
     TEST_MAIN_END();
 }

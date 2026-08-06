@@ -257,9 +257,16 @@ support the requested size — pick another with `--width`/`--height`.
 Start **BA first**. It listens and waits.
 
 ```sh
-# On MA
-./build/ba --frames 500 --trials 5 --root ~/aligned-runs
+# On MA -- ask for a number of pairs and a time limit, not a trial count
+./build/ba --want 400 --time-budget-sec 300 --root ~/aligned-runs
 ```
+
+`--want N` runs trials until the run has collected N pairs within `--tight-us`
+of each other, and `--time-budget-sec` stops it regardless. This is usually
+what you want: how many trials it takes depends on how far apart the two
+cameras' frame rates drift, which is not knowable up front. `--trials N` still
+works as a hard ceiling, and `--keep N` bounds how many pairs (and therefore
+how much disk) the run retains.
 
 BA prints its port and enumerates the local addresses, flagging the one that
 looks like the cable:

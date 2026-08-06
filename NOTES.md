@@ -46,6 +46,8 @@ here should depend on, or be depended on by, sibling repos.
 | 2026-08-06 | Timestamps use `mach_absolute_time()` on macOS rather than `clock_gettime(CLOCK_MONOTONIC)` | That is the exact domain AVFoundation stamps `CMSampleBuffer`s in. Sharing the domain means a capture timestamp and a local clock reading are directly comparable with no conversion that could silently drift. |
 | 2026-08-06 | Exposure estimate = `CMSampleBuffer` PTS + ½ exposure duration − per-machine calibration bias | PTS is a sensor-side capture time, not a delivery time, so it is already the right starting point; the half-exposure term moves it to the midpoint of integration; the bias term is the hook for calibrating residual per-device latency against an external strobe. |
 | 2026-08-06 | Pairing is **optimal, not greedy**: non-crossing DP over the two sorted timelines | With cost `\|Δt\|` on two sorted sequences, an optimal matching is provably non-crossing, so an O(n·m) DP finds the true optimum. Maximizes pair count within `eps`, tie-broken on total absolute error. Greedy nearest-neighbour is easy to beat and would understate the achievable count. |
+| 2026-08-06 | **Pairs accumulate in a fixed-capacity run-level reservoir across all trials**, rather than one trial being chosen as the winner | Measurement forced this. The two cameras do not reliably share a frame rate, and when rates differ the relative phase sweeps the whole period, so each trial contributes a *different* burst of tight pairs. Keeping one trial of five discarded four crossings — about a fivefold loss. Fixed capacity with worst-pair displacement keeps disk bounded however long the run lasts, and quality monotonically improves. |
+| 2026-08-06 | **The caller asks for a number of pairs and a time budget**, not just a trial count | How many trials it takes to collect N good pairs depends on the rate drift between the two cameras, which is not knowable in advance. `trials`, `target_tight_pairs` and `time_budget_ns` are independent stopping conditions, whichever fires first; a run configured with none of them is refused rather than silently given a default, so a caller cannot believe they asked for something they did not. |
 | 2026-08-06 | Repeated trials nudge MB's session start by the measured residual phase `−φ` | Free-running sensors cannot be phase-commanded directly; restarting a capture session re-seeds the phase. So this is a guided search, not a servo. Best trial is kept; the caveat is documented rather than hidden. |
 
 ## Open questions
@@ -56,17 +58,10 @@ here should depend on, or be depended on by, sibling repos.
   rule (W1). `README.md` and `docs/two-macs.md` currently carry the narrative.
 - No git remote configured, so nothing is pushed. Add one when there is a
   destination.
-- **Should the conductor aggregate matched pairs across trials instead of
-  keeping only the best one?** When the two cameras run at different rates the
-  phase sweeps, so every trial contributes a distinct burst of tightly matched
-  pairs and "best trial wins" throws most of them away. This looks like the
-  single highest-value change available, and it makes the system tolerant of
-  the rate mismatch rather than dependent on curing it. Needs a decision on
-  disk (aggregating means keeping every trial's frames, or copying the tight
-  pairs into a merged directory as the run proceeds).
 - **Why does this camera flip between exactly 29.98 and 23.12 fps?** Not
   explained. Lighting was ruled out as the sole cause; Reactions is enabled and
-  untested as a factor.
+  untested as a factor. Less urgent now that the aggregate makes a rate
+  mismatch survivable rather than fatal.
 - The real two-Mac run has never been executed — only one machine is
   available here. The camera shim is verified against real hardware on one
   side; the two-host path is verified in simulation. See "What is *not*

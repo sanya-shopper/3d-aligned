@@ -75,13 +75,37 @@ future MA frame is later still. Those frames are dropped and their disk slots
 returned to a free list. Frames newer than that horizon are left alone, because
 their partner may not have arrived yet.
 
-**Repetition is a guided search, not a servo.** Two free-running sensors cannot
-be told to change phase. What you *can* do is restart a capture session, which
-re-seeds the phase. So after each trial the conductor measures the residual
-phase between the two timelines (as a circular mean over one frame period — a
-plain average would be wrong at the wrap) and arms the next trial with that
-offset subtracted. It converges when it converges; the best trial is kept
-regardless, and every trial's numbers are in `run.txt`.
+**Pairs accumulate across trials.** This is the part that measurement forced,
+not design. The two cameras do not reliably run at the same frame rate —
+macOS enforces a rate ceiling but not a floor, so one machine can settle at
+23 fps while the other holds 30 — and when the rates differ the relative phase
+does not sit still, it *sweeps* through the whole frame period. Each trial
+therefore passes through perfect alignment once and yields a burst of very
+closely matched pairs around that crossing.
+
+So the run keeps a **reservoir of the best pairs across every trial** rather
+than picking a winning trial. Capacity is fixed and reserved up front; once
+full, a new pair is admitted only by displacing the worst one held. Disk stays
+bounded however long the run goes on, and quality only improves. Measured on
+the real hardware, keeping one trial out of five discarded four crossings —
+roughly a fivefold loss.
+
+**Ask for pairs, not trials.** How long it takes to collect N good pairs
+depends on how far apart the two cameras drift, which you cannot know in
+advance. So the conductor takes a target and a time budget:
+
+```sh
+./build/ba --want 400 --time-budget-sec 300
+```
+
+It runs trials until the reservoir holds 400 pairs within `--tight-us`, the
+budget expires, or `--trials` is hit — and the report says which.
+
+**Phase nudging is still there** — after each trial the conductor measures the
+residual phase (a circular mean over one frame period; a plain average would
+be wrong at the wrap) and shifts the next trial's start by minus that. It
+helps when the rates *do* match. When they do not, it cannot converge, and the
+reservoir is what actually accumulates the result.
 
 ## Storage
 
@@ -95,17 +119,20 @@ and culling is a slot handed back rather than a file rewrite.
 
 ```
 <root>/run-<seconds>-<pid>/
-    run.txt              summary, per-trial table, and which trial won
-    trial-000/
+    run.txt              summary, per-trial table, why the run stopped
+    pairs/               <-- the result: best pairs across every trial
         ma.slab          preallocated: capacity x frame bytes
         mb.slab
         frames_ma.csv    slot -> metadata
         frames_mb.csv    (timestamps here are mapped into MA's domain)
-        pairs.csv        the matched pairs, with raw and mapped timestamps
+        pairs.csv        with raw and mapped timestamps, and which trial
+    trial-000/           per-trial working data; deleted as the run proceeds
 ```
 
-By default losing trials are deleted as the run proceeds, so peak disk use is
-about two trials. `--keep-all` keeps everything.
+`pairs/` is what BA reports and what you open with `aligned_reader`. Trial
+directories are working space and are deleted once their pairs have been
+offered to the reservoir; `--keep-all` retains them. Peak disk is the
+reservoir (`--keep`, default `--frames`) plus one trial.
 
 ## Building
 
