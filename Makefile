@@ -4,6 +4,7 @@
 #   make test       run the unattended test suite
 #   make test-camera  build and run the real-camera smoke test (prompts for
 #                   camera access; deliberately not part of `make test`)
+#   make dist     universal BB + camera_smoke to copy to the second Mac
 #   make clean
 
 CC      ?= cc
@@ -36,9 +37,11 @@ LIB     = $(BUILD)/libaligned.a
 ifdef HAVE_AVF
   PLAT_OBJ = $(BUILD)/obj/source_avf.o
   PLAT_DEF = -DALIGNED_HAVE_AVF=1
+  AVF_SRC  = platform/source_avf.m
 else
   PLAT_OBJ =
   PLAT_DEF =
+  AVF_SRC  =
 endif
 
 APPS = $(BUILD)/ba $(BUILD)/bb $(BUILD)/aligned-dump
@@ -46,7 +49,7 @@ APPS = $(BUILD)/ba $(BUILD)/bb $(BUILD)/aligned-dump
 TEST_SRC = $(wildcard tests/test_*.c)
 TESTS    = $(patsubst tests/%.c,$(BUILD)/%,$(TEST_SRC))
 
-.PHONY: all test test-camera clean
+.PHONY: all test test-camera dist clean
 all: $(LIB) $(APPS) $(TESTS)
 
 $(BUILD)/obj:
@@ -102,6 +105,50 @@ test-camera: $(BUILD)/camera_smoke
 $(BUILD)/camera_smoke: tests/camera_smoke.m platform/source_avf.m platform/source_avf.h $(LIB) | $(BUILD)/obj
 	$(CC) -std=c99 $(OPT) -Wall $(CPPFLAGS) -fobjc-arc -o $@ \
 	      $< platform/source_avf.m $(LIB) $(LDLIBS) $(FRAMEWORKS)
+
+# --------------------------------------------------------------- dist ----
+#
+# Self-contained binaries to hand to the other Mac.  Built universal
+# (arm64 + x86_64) in a single compiler invocation, so it does not matter
+# whether the far machine is Apple Silicon or Intel -- worth the few seconds
+# because the failure mode otherwise is a "bad CPU type" error on a laptop you
+# have already walked across the room to.
+#
+# Only BB and the camera smoke test go here.  MA keeps the frames, so the
+# follower is all the far side needs.
+#
+# Both get an ad-hoc signature with a stable identifier.  The signature buys
+# no trust -- it is not notarised -- but a fixed identifier gives macOS's
+# privacy database something durable to hang a camera grant on, instead of a
+# name that changes with the path it happens to be sitting at.
+
+DIST      = $(BUILD)/dist
+UNIVERSAL = -arch arm64 -arch x86_64
+# No -g here: debug info would leave .dSYM bundles sitting next to the
+# binaries, and the whole point of this directory is that everything in it is
+# something you hand to the other machine.
+DIST_OPT  = -O2
+
+.PHONY: dist
+dist: $(DIST)/bb $(DIST)/camera_smoke
+	@echo
+	@echo "AirDrop these to the other Mac:"
+	@ls -1 $(DIST)/bb $(DIST)/camera_smoke
+	@echo
+	@lipo -archs $(DIST)/bb | sed 's/^/  bb archs: /'
+
+$(DIST):
+	@mkdir -p $@
+
+$(DIST)/bb: apps/bb.c apps/appcommon.c $(LIB_SRC) | $(DIST)
+	$(CC) -std=c99 $(DIST_OPT) $(CPPFLAGS) $(PLAT_DEF) $(UNIVERSAL) -fobjc-arc -o $@ \
+	      $^ $(AVF_SRC) $(LDLIBS) $(FRAMEWORKS)
+	@codesign --force --sign - --identifier org.aligned.bb $@
+
+$(DIST)/camera_smoke: tests/camera_smoke.m $(LIB_SRC) | $(DIST)
+	$(CC) -std=c99 $(DIST_OPT) $(CPPFLAGS) $(UNIVERSAL) -fobjc-arc -o $@ \
+	      $^ $(AVF_SRC) $(LDLIBS) $(FRAMEWORKS)
+	@codesign --force --sign - --identifier org.aligned.camera_smoke $@
 
 clean:
 	rm -rf $(BUILD)

@@ -89,19 +89,147 @@ between two MacBook Airs the minimum was 0.851 ms, which is comfortable against
 a 33 ms frame period but is not nothing — it is why `--tight-us` defaults to
 2000 rather than something heroic.
 
-## 2. Grant camera access
+## 2. Get BB onto MB
+
+Only **MB** needs anything copied to it, and only two files. MA keeps every
+frame, so the follower is all the far side runs.
+
+Build them first, on MA:
+
+```sh
+make dist
+```
+
+That produces, in `build/dist/`:
+
+| File | Size | What it is |
+|------|------|------------|
+| `bb` | 179 KB | the follower |
+| `camera_smoke` | 179 KB | verifies MB's camera before you commit to a run |
+
+Those two files are the entire contents of `build/dist/` — nothing else in
+there to sort through when you open it in Finder.
+
+Both are **universal** (`arm64` + `x86_64`) and statically contain the whole
+library — they link nothing but system frameworks, so there is no runtime, no
+dylib and no source tree to copy alongside them. Confirm with:
+
+```sh
+lipo -archs build/dist/bb          # arm64 x86_64
+otool -L build/dist/bb             # only /usr/lib and /System/Library
+```
+
+You do **not** need `ba`, `aligned-dump`, the Makefile, or the source on MB.
+
+### Copying by AirDrop
+
+1. In Finder, open `build/dist/`, select **both** `bb` and `camera_smoke`,
+   right-click → **Share** → **AirDrop**, and pick MB.
+2. Accept on MB. They land in `~/Downloads`.
+
+Then, on MB, in Terminal:
+
+```sh
+cd ~/Downloads
+
+# AirDrop tags every received file as quarantined.  Gatekeeper will refuse to
+# run an unsigned command-line binary that carries that tag -- you get
+# "cannot be opened because the developer cannot be verified", and there is no
+# Open Anyway button for a CLI tool.  Strip it:
+xattr -d com.apple.quarantine bb camera_smoke
+
+# AirDrop does not reliably preserve the executable bit.
+chmod +x bb camera_smoke
+
+./bb --help          # should print usage
+```
+
+If `xattr -d` reports "No such xattr", the tag was not applied — that is fine,
+carry on. To see what is actually attached: `xattr -l bb`.
+
+> These binaries are ad-hoc signed by the linker, not notarised by Apple. That
+> is why the quarantine tag has to come off by hand. Do this only for binaries
+> you built yourself and moved deliberately, which is exactly this case.
+
+### Copying by ssh instead (better, if you are willing to enable it)
+
+Right now MB is not listening on port 22 — I checked, it is closed. But
+**ssh works fine over this cable** once Remote Login is on, and it is worth
+enabling: it turns a walk-across-the-room into a one-line command, which
+matters because you will want to re-run trials.
+
+On **MB**: System Settings → General → **Sharing** → turn on **Remote Login**.
+
+Then from MA, using MB's address on the cable interface:
+
+```sh
+scp build/dist/bb build/dist/camera_smoke  you@169.254.150.24:~/
+ssh you@169.254.150.24 'chmod +x ~/bb ~/camera_smoke'
+```
+
+Files copied by `scp` are **not** quarantined, so the `xattr` step is
+unnecessary on this route.
+
+With ssh available you can then drive the whole run from MA — see
+[step 4](#4-run-it).
+
+#### One catch: cameras and ssh
+
+macOS gates camera access through TCC, its privacy database, and TCC decides
+what to allow based on which application is *responsible* for the process. A
+binary you launch from Terminal is Terminal's responsibility, and Terminal can
+be prompted. A binary launched over ssh is a child of `sshd`, which has no
+window to put a prompt in — so the request may be **denied outright rather
+than prompted**, and `bb` will report `camera: unsupported`.
+
+Do not find this out in the middle of a run. Test it in five seconds, from MA:
+
+```sh
+ssh you@169.254.150.24 '~/camera_smoke'
+```
+
+- **If it captures 60 frames**, ssh-driven runs work on your setup and you are
+  done — use the one-command form in [step 4](#4-run-it).
+- **If it reports `could not open the camera: unsupported`**, TCC refused.
+  Grant it explicitly on MB: System Settings → Privacy & Security → **Camera**,
+  then add `bb` and `camera_smoke` (drag them in from Finder, ⇧⌘G to type the
+  path). Re-run the test.
+- **If that still fails**, ssh can still do all the file copying and every
+  non-camera command; just start `bb` itself from a Terminal window on MB. You
+  only have to do that once per run, not once per trial.
+
+The binaries carry an ad-hoc signature with a fixed identifier
+(`org.aligned.bb`), which gives TCC something stable to attach a grant to. It
+is not a notarised signature and buys no trust — but without a fixed
+identifier a grant would be even more likely to evaporate when you copy over a
+rebuilt binary. Expect to re-approve after a rebuild regardless; that is what
+an unsigned tool costs.
+
+## 3. Grant camera access on both machines
 
 Both binaries open the built-in camera. The first run triggers a macOS
-permission prompt attributed to whichever terminal application launched them.
+permission prompt attributed to whichever terminal application launched them,
+so it has to happen once, interactively, on each machine.
 
-Do this once on each machine, before the real run:
+On **MA**, from the source tree:
 
 ```sh
 make test-camera
 ```
 
-It captures 60 frames and reports the frame interval and the delivery latency.
-A healthy result looks like:
+On **MB**, using the binary you just copied:
+
+```sh
+~/camera_smoke          # or ~/Downloads/camera_smoke if you used AirDrop
+```
+
+> Do this on MB *before* the real run, **at MB's own keyboard**. If the first
+> thing that ever opens MB's camera is `bb` launched over ssh, there is no
+> session for the prompt to appear in and the request is refused rather than
+> asked. See [cameras and ssh](#one-catch-cameras-and-ssh) above.
+
+Either way it captures 60 frames and reports the frame interval and the
+delivery latency. A healthy result looks like:
 
 ```
 captured 60 of 60 frames
@@ -116,7 +244,7 @@ Pairing on arrival times would be wrong by roughly a whole frame period.
 If it reports `0 of 60 frames` with a geometry complaint, the camera does not
 support the requested size — pick another with `--width`/`--height`.
 
-## 3. Run it
+## 4. Run it
 
 Start **BA first**. It listens and waits.
 
@@ -125,27 +253,51 @@ Start **BA first**. It listens and waits.
 ./build/ba --frames 500 --trials 5 --root ~/aligned-runs
 ```
 
-BA prints its port and enumerates the local addresses, marking the bridge:
+BA prints its port and enumerates the local addresses, flagging the one that
+looks like the cable:
 
 ```
 BA listening on port 47800
-local addresses (BB should dial the bridge one):
-  en0        192.168.1.24
-  bridge0    169.254.83.11                     <-- Thunderbolt/USB4 bridge
+local addresses (BB should dial the one on the cable):
+  en0        172.20.10.2
+  en8        169.254.188.172                     <-- self-assigned: likely the direct cable
 waiting up to 600s for BB...
 ```
 
-Then on MB, dial that bridge address:
+Then on MB, dial **MA's** address from that list — `169.254.188.172` in this
+example, not MB's own:
 
 ```sh
 # On MB
-./build/bb --host 169.254.83.11
+~/bb --host 169.254.188.172
 ```
 
 BB retries the connection for two minutes by default, so it does not matter
 much which one you start first — but BA first is the intended order.
 
-## 4. Read the result
+### Driving both ends from MA, if you enabled ssh
+
+Once Remote Login is on, the whole run is one command. Start BB in the
+background over ssh, then BA in the foreground:
+
+```sh
+# From MA.  MB_ADDR is MB's address; MA_ADDR is MA's own, which BB dials back.
+MB_ADDR=169.254.150.24
+MA_ADDR=169.254.188.172
+
+ssh you@$MB_ADDR "~/bb --host $MA_ADDR --quiet" &
+./build/ba --frames 500 --trials 5 --root ~/aligned-runs
+wait
+```
+
+`-n` is worth adding to the ssh invocation (`ssh -n ...`) if you find it
+swallowing your terminal input.
+
+This is the form worth using once you are iterating on trial counts or frame
+rates, because a five-trial run at 500 frames takes well over a minute and you
+will want to change one parameter and go again.
+
+## 5. Read the result
 
 BA finishes with:
 
@@ -172,7 +324,7 @@ Walk the pairs with:
 ./build/aligned-dump --extract 0 --out /tmp <pairs-directory>   # two PGM files
 ```
 
-## 5. Calibrate (optional, but do it before trusting the numbers)
+## 6. Calibrate (optional, but do it before trusting the numbers)
 
 The timestamps are the best estimate the software can make, but there is a
 residual the software cannot see. macOS gives no public API for the exposure
@@ -205,8 +357,24 @@ change; that is jitter, not bias.
 
 ## Troubleshooting
 
-**BB says "connect: timed out".** The bridge is not up, or you used the wrong
-address. Check `ping` first. Verify with `ifconfig bridge0` on both ends.
+**BB says "connect: timed out".** The link is not up, or you dialled the wrong
+address. Two easy mistakes: pointing BB at MB's own address instead of MA's,
+and using the Wi-Fi address instead of the cable one. `ping` MA from MB first.
+
+**MB says "cannot be opened because the developer cannot be verified".** The
+AirDropped binary still carries its quarantine tag. On MB:
+`xattr -d com.apple.quarantine ~/Downloads/bb`.
+
+**MB says "Permission denied" or "command not found" running `./bb`.** The
+executable bit did not survive the copy: `chmod +x ~/Downloads/bb`.
+
+**MB says "bad CPU type in executable".** The binary is not universal — that
+happens if you copied `build/bb` rather than `build/dist/bb`. Run `make dist`
+and copy from there; check with `lipo -archs`.
+
+**BB over ssh says `camera: unsupported`, but works fine from MB's own
+Terminal.** TCC refused the camera to an ssh-launched process. See
+[cameras and ssh](#one-catch-cameras-and-ssh).
 
 **BA says "peer connected" then the run fails with "unsupported".** The two
 cameras disagree on geometry. `aligned` refuses to rescale, because silently
