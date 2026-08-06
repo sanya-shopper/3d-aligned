@@ -56,6 +56,17 @@ here should depend on, or be depended on by, sibling repos.
   rule (W1). `README.md` and `docs/two-macs.md` currently carry the narrative.
 - No git remote configured, so nothing is pushed. Add one when there is a
   destination.
+- **Should the conductor aggregate matched pairs across trials instead of
+  keeping only the best one?** When the two cameras run at different rates the
+  phase sweeps, so every trial contributes a distinct burst of tightly matched
+  pairs and "best trial wins" throws most of them away. This looks like the
+  single highest-value change available, and it makes the system tolerant of
+  the rate mismatch rather than dependent on curing it. Needs a decision on
+  disk (aggregating means keeping every trial's frames, or copying the tight
+  pairs into a merged directory as the run proceeds).
+- **Why does this camera flip between exactly 29.98 and 23.12 fps?** Not
+  explained. Lighting was ruled out as the sole cause; Reactions is enabled and
+  untested as a factor.
 - The real two-Mac run has never been executed — only one machine is
   available here. The camera shim is verified against real hardware on one
   side; the two-host path is verified in simulation. See "What is *not*
@@ -323,11 +334,24 @@ Three causes, nested:
    20 fps reads back as `min=33.3333, max=50.0`. So the delivered rate is set
    by auto-exposure, not by the caller.
 
-   Confirmed from the camera's own `MetadataDictionary`: at 23.12 fps,
-   `AEAverage=168` against `AETarget=210` (under-lit, gain applied); later at
-   29.98 fps, `AEAverage=201` against `AETarget=215`. Same ~123 lux both times
-   — what moved was how close AE was to its target. **Frame rate follows
-   auto-exposure**; there is no software override.
+   **The cause of the drop is still unexplained.** I first attributed it to
+   auto-exposure in dim light and stated that too confidently. Later
+   measurements contradict it: 149 lux gave 29.68 fps, 184 lux gave 29.53, and
+   **194 lux gave 23.12** — more light, lower rate — with
+   `AELimitsReached = 0` throughout. Auto-exposure was not out of range.
+
+   What is solid: the rate only ever takes two exact values on this machine,
+   33.355 ms (29.98 fps) and 43.256 ms (23.12 fps), and flips between them
+   across process launches. Two discrete states look like a mode switch, not
+   continuous exposure adaptation. `reactionEffectsEnabled = 1` on this Mac
+   (Center Stage, Portrait, Studio Light and Background Replacement all off);
+   Reactions runs gesture detection on the stream and is a candidate, untested.
+
+   A white fullscreen window does measurably raise the light the camera sees
+   (+23% to +51% lux, reproducible) but was never shown to raise the frame
+   rate, because the camera was already at its 30 fps ceiling whenever the
+   lamp was tried. `apps/light.m` builds `aligned-light` for this; it is
+   optional and unproven, and glare makes it unusable in some scenes.
 
 3. **The smoke test hid it.** Its rate check allowed a 2x deviation, so it
    reported "passed" at 23 fps — the single most misleading thing in the
@@ -340,6 +364,16 @@ the same rate and differ only in phase. When rates differ, relative phase
 sweeps the whole frame period and no nudge can help — so the conductor now
 measures each camera's achieved rate every trial, prints it, and warns
 explicitly when they disagree by more than 1%.
+
+**A sweep is not purely bad news, and the current design wastes it.** With
+mismatched rates the phase sweeps *through* perfect alignment once per beat
+period, so each trial contains a burst of very tight pairs around the
+crossing. The arithmetic checks out exactly: the ±2 ms window is 4/33.3 = 12%
+of a period, and the run produced 47 tight pairs out of 386 = 12.2%. But
+`keep_all_trials = 0` discards four of the five crossings — the conductor
+keeps only the single best trial. **Aggregating tight pairs across trials
+would have yielded roughly 5x as many**, and that is precisely what the brief
+asked to maximise. Proposed, not yet built; see the open question below.
 
 The clock machinery was never implicated: 273 µs best round trip, 20 µs fit
 residual, 386 of 387 MA frames paired.

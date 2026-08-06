@@ -42,6 +42,7 @@ typedef struct {
     /* Scene statistics lifted from the camera's own metadata; see
      * aligned_avf_scene_stats(). */
     double     lux, ae_average, ae_target;
+    int        ae_limits_reached;
     int        have_stats;
 
     /* Retained by the Objective-C wrapper below; void* to keep this struct C. */
@@ -135,11 +136,13 @@ static avf_ctx *g_last_ctx;
                 NSNumber *lux = meta[@"LuxLevel"];
                 NSNumber *avg = meta[@"AEAverage"];
                 NSNumber *tgt = meta[@"AETarget"];
-                if (lux || avg || tgt) {
+                NSNumber *lim = meta[@"AELimitsReached"];
+                if (lux || avg || tgt || lim) {
                     pthread_mutex_lock(&c->lock);
                     if (lux) c->lux        = lux.doubleValue;
                     if (avg) c->ae_average = avg.doubleValue;
                     if (tgt) c->ae_target  = tgt.doubleValue;
+                    if (lim) c->ae_limits_reached = lim.intValue != 0;
                     c->have_stats = 1;
                     pthread_mutex_unlock(&c->lock);
                 }
@@ -679,18 +682,19 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
     }
 }
 
-int aligned_avf_scene_stats(double *lux, double *ae_average, double *ae_target)
+int aligned_avf_scene_stats(aligned_avf_scene *out)
 {
     avf_ctx *c = g_last_ctx;
-    if (!c) {
+    if (!c || !out) {
         return ALIGNED_ERR_NOTFOUND;
     }
     pthread_mutex_lock(&c->lock);
     int have = c->have_stats;
     if (have) {
-        if (lux)        *lux        = c->lux;
-        if (ae_average) *ae_average = c->ae_average;
-        if (ae_target)  *ae_target  = c->ae_target;
+        out->lux               = c->lux;
+        out->ae_average        = c->ae_average;
+        out->ae_target         = c->ae_target;
+        out->ae_limits_reached = c->ae_limits_reached;
     }
     pthread_mutex_unlock(&c->lock);
     return have ? ALIGNED_OK : ALIGNED_ERR_NOTFOUND;

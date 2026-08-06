@@ -113,12 +113,20 @@ int main(void)
                mean_iv / 1e6, min_iv / 1e6, max_iv / 1e6, 1000.0 / FPS);
         printf("achieved rate : %.2f fps (requested %.2f)\n", 1e9 / mean_iv, FPS);
 
-        double lux = 0, ae_avg = 0, ae_tgt = 0;
-        int have_scene = aligned_avf_scene_stats(&lux, &ae_avg, &ae_tgt) == ALIGNED_OK;
+        aligned_avf_scene scene;
+        memset(&scene, 0, sizeof(scene));
+        int have_scene = aligned_avf_scene_stats(&scene) == ALIGNED_OK;
         if (have_scene) {
-            printf("scene         : %.0f lux, auto-exposure at %.0f of a %.0f target%s\n",
-                   lux, ae_avg, ae_tgt,
-                   ae_avg < ae_tgt * 0.95 ? "  <-- under-lit" : "");
+            /*
+             * Report, do not editorialise.  An earlier version flagged
+             * "under-lit" whenever ae_average sat below ae_target, which fires
+             * in a perfectly good room -- auto-exposure compensates to hold
+             * its target, so the gap between them says nothing by itself.
+             */
+            printf("scene         : %.0f lux, auto-exposure %.0f/%.0f, "
+                   "AE limits reached: %s\n",
+                   scene.lux, scene.ae_average, scene.ae_target,
+                   scene.ae_limits_reached ? "YES" : "no");
         }
 
         /*
@@ -134,21 +142,30 @@ int main(void)
         check(rate_ok, "achieved frame rate is within 10% of the requested rate");
         if (!rate_ok) {
             printf("\n"
-                "  The camera is not holding the requested rate.  On the built-in\n"
-                "  FaceTime camera this is almost always LIGHTING: auto-exposure\n"
-                "  lengthens the exposure in a dim scene and the frame rate falls\n"
-                "  to match.  macOS accepts activeVideoMaxFrameDuration but does\n"
-                "  not enforce it, so there is no software fix -- only the rate\n"
-                "  ceiling is honoured.\n"
+                "  The camera is not holding the requested rate, and macOS gives\n"
+                "  no way to force it: activeVideoMinFrameDuration (the rate\n"
+                "  ceiling) is enforced, but activeVideoMaxFrameDuration (the\n"
+                "  floor) is accepted and ignored, and the minimum cannot be\n"
+                "  raised at all.\n"
                 "\n"
-                "  Add light (a lamp, a window, or a bright white window on screen\n"
-                "  pointed at the camera) and run this again.  Both machines need\n"
-                "  to report close to %.2f fps before a run is worth starting.\n",
-                FPS);
+                "  Things worth trying, in order of how often they matter:\n"
+                "    1. Control Center > Video Effects -- turn OFF Reactions,\n"
+                "       Center Stage, Portrait and Studio Light.  These process\n"
+                "       the stream and can cost frame rate.\n"
+                "    2. Quit anything else using the camera.\n"
+                "    3. Add light.  On this hardware the rate has been observed\n"
+                "       at both 30 and 23 fps at similar light levels, so this is\n"
+                "       worth trying but is NOT a reliable lever.\n"
+                "\n"
+                "  What actually matters is that BOTH machines land on the SAME\n"
+                "  rate.  Two cameras at different rates cannot be aligned by any\n"
+                "  amount of retrying -- their relative phase sweeps the whole\n"
+                "  frame period.  If you cannot get 30 on both, try requesting a\n"
+                "  rate both can hold.\n");
             if (have_scene) {
-                printf(
-                "\n  Watch the scene line as you add light: auto-exposure should\n"
-                "  climb toward its target, and the frame rate should follow.\n");
+                printf("\n  Scene right now: %.0f lux, AE limits reached: %s.\n",
+                       scene.lux,
+                       scene.ae_limits_reached ? "YES -- out of range" : "no");
             }
         }
 

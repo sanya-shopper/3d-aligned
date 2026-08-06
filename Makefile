@@ -38,13 +38,15 @@ ifdef HAVE_AVF
   PLAT_OBJ = $(BUILD)/obj/source_avf.o
   PLAT_DEF = -DALIGNED_HAVE_AVF=1
   AVF_SRC  = platform/source_avf.m
+  # The lamp is AppKit, so it only exists on macOS.
+  LIGHT_APP = $(BUILD)/aligned-light
 else
   PLAT_OBJ =
   PLAT_DEF =
   AVF_SRC  =
 endif
 
-APPS = $(BUILD)/ba $(BUILD)/bb $(BUILD)/aligned-dump
+APPS = $(BUILD)/ba $(BUILD)/bb $(BUILD)/aligned-dump $(LIGHT_APP)
 
 TEST_SRC = $(wildcard tests/test_*.c)
 TESTS    = $(patsubst tests/%.c,$(BUILD)/%,$(TEST_SRC))
@@ -76,6 +78,10 @@ $(BUILD)/bb: $(BUILD)/obj/bb.app.o $(BUILD)/obj/appcommon.app.o $(PLAT_OBJ) $(LI
 
 $(BUILD)/aligned-dump: $(BUILD)/obj/aligned_dump.app.o $(LIB)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/aligned-light: apps/light.m | $(BUILD)/obj
+	$(CC) -std=c99 $(OPT) -Wall -Wextra -Wno-unused-parameter $(CPPFLAGS) \
+	      -fobjc-arc -o $@ $< -framework Foundation -framework AppKit
 
 $(BUILD)/test_%: tests/test_%.c $(LIB) tests/harness.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LIB) $(LDLIBS)
@@ -130,10 +136,10 @@ UNIVERSAL = -arch arm64 -arch x86_64
 DIST_OPT  = -O2
 
 .PHONY: dist
-dist: $(DIST)/bb $(DIST)/camera_smoke
+dist: $(DIST)/bb $(DIST)/camera_smoke $(DIST)/aligned-light
 	@echo
 	@echo "AirDrop these to the other Mac:"
-	@ls -1 $(DIST)/bb $(DIST)/camera_smoke
+	@ls -1 $(DIST)/bb $(DIST)/camera_smoke $(DIST)/aligned-light
 	@echo
 	@lipo -archs $(DIST)/bb | sed 's/^/  bb archs: /'
 
@@ -144,6 +150,11 @@ $(DIST)/bb: apps/bb.c apps/appcommon.c $(LIB_SRC) | $(DIST)
 	$(CC) -std=c99 $(DIST_OPT) $(CPPFLAGS) $(PLAT_DEF) $(UNIVERSAL) -fobjc-arc -o $@ \
 	      $^ $(AVF_SRC) $(LDLIBS) $(FRAMEWORKS)
 	@codesign --force --sign - --identifier org.aligned.bb $@
+
+$(DIST)/aligned-light: apps/light.m | $(DIST)
+	$(CC) -std=c99 $(DIST_OPT) $(CPPFLAGS) $(UNIVERSAL) -fobjc-arc -o $@ \
+	      $< -framework Foundation -framework AppKit
+	@codesign --force --sign - --identifier org.aligned.light $@
 
 $(DIST)/camera_smoke: tests/camera_smoke.m $(LIB_SRC) | $(DIST)
 	$(CC) -std=c99 $(DIST_OPT) $(CPPFLAGS) $(UNIVERSAL) -fobjc-arc -o $@ \

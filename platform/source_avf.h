@@ -34,18 +34,25 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
  * the frame interval -- in a dim scene.  When two machines disagree on rate,
  * these numbers say why, and whether adding light will fix it.
  *
- *   lux        scene illumination as the camera measures it
- *   ae_average current average scene brightness
- *   ae_target  the brightness auto-exposure is trying to reach
- *
- * ae_average well below ae_target means the camera is still reaching for
- * light and will trade frame rate to get it.
+ * Note that ae_average sitting close to ae_target proves nothing on its own:
+ * auto-exposure compensates with gain and exposure precisely so that it can
+ * hold its target, so the two track each other in a well-lit room and a dim
+ * one alike.  ae_limits_reached is the honest signal -- it says auto-exposure
+ * has exhausted its adjustment range, which is when it starts buying light by
+ * lengthening the frame interval.
  *
  * Reports the most recently created AVF source; this shim is used by
  * processes that open exactly one camera.  Returns ALIGNED_ERR_NOTFOUND
  * before any frame has carried the metadata.
  */
-int aligned_avf_scene_stats(double *lux, double *ae_average, double *ae_target);
+typedef struct {
+    double lux;                /* scene illumination as the camera measures it */
+    double ae_average;         /* current average scene brightness */
+    double ae_target;          /* brightness auto-exposure is aiming for */
+    int    ae_limits_reached;  /* auto-exposure has run out of adjustment range */
+} aligned_avf_scene;
+
+int aligned_avf_scene_stats(aligned_avf_scene *out);
 
 #ifdef __cplusplus
 }
