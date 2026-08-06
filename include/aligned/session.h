@@ -76,6 +76,15 @@ typedef struct {
     uint32_t              pairs_tight;
     double                mean_abs_ns;
     int64_t               max_abs_ns;
+    /*
+     * The thresholds actually in force.  The config lets these default to
+     * "half a frame period" and "one frame period", so reporting the resolved
+     * values saves every caller from re-deriving them -- and from getting it
+     * wrong if the defaults ever change.
+     */
+    aligned_ns            eps_ns;
+    aligned_ns            tight_ns;
+    aligned_ns            cull_ns;
     aligned_clock_model   clock;
     aligned_trial_report *trials;       /* trials_run entries; caller frees */
 } aligned_run_report;

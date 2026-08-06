@@ -99,7 +99,7 @@ test-camera: $(BUILD)/camera_smoke
 	@echo "This opens the built-in camera and will prompt for access."
 	$(BUILD)/camera_smoke
 
-$(BUILD)/camera_smoke: tests/camera_smoke.m $(LIB) | $(BUILD)/obj
+$(BUILD)/camera_smoke: tests/camera_smoke.m platform/source_avf.m platform/source_avf.h $(LIB) | $(BUILD)/obj
 	$(CC) -std=c99 $(OPT) -Wall $(CPPFLAGS) -fobjc-arc -o $@ \
 	      $< platform/source_avf.m $(LIB) $(LDLIBS) $(FRAMEWORKS)
 

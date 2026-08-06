@@ -369,6 +369,9 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
     aligned_source_set_bias(local, cfg.capture_bias_ns);
 
     memset(out, 0, sizeof(*out));
+    out->eps_ns   = cfg.match_eps_ns;
+    out->tight_ns = cfg.tight_ns;
+    out->cull_ns  = cfg.cull_ns;
 
     uint32_t rw, rh, rfmt;
     double   rfps;

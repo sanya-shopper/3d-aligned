@@ -31,6 +31,13 @@ typedef struct {
     int        running;
     uint64_t   seq;
     uint64_t   dropped;
+    /*
+     * Set if the device ever hands us a buffer that is not the geometry we
+     * configured.  Silently discarding those would look exactly like a camera
+     * that produces nothing, which is a miserable thing to debug.
+     */
+    int        geometry_error;
+    uint32_t   bad_width, bad_height;
 
     /* Retained by the Objective-C wrapper below; void* to keep this struct C. */
     void *session;
@@ -99,6 +106,24 @@ typedef struct {
 
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!img) {
+        return;
+    }
+
+    /*
+     * Geometry is a configuration failure, not a bad frame: report it once and
+     * wake the consumer rather than dropping frames until it times out.
+     */
+    uint32_t gw = (uint32_t)CVPixelBufferGetWidth(img);
+    uint32_t gh = (uint32_t)CVPixelBufferGetHeight(img);
+    if (gw != c->width || gh != c->height) {
+        pthread_mutex_lock(&c->lock);
+        if (!c->geometry_error) {
+            c->geometry_error = 1;
+            c->bad_width  = gw;
+            c->bad_height = gh;
+        }
+        pthread_cond_broadcast(&c->cond);
+        pthread_mutex_unlock(&c->lock);
         return;
     }
 
@@ -245,6 +270,14 @@ static int avf_next(void *vctx, aligned_frame_meta *meta, void *buf, size_t cap,
 
     pthread_mutex_lock(&c->lock);
     while (c->count == 0) {
+        if (c->geometry_error) {
+            uint32_t bw = c->bad_width, bh = c->bad_height;
+            pthread_mutex_unlock(&c->lock);
+            fprintf(stderr,
+                    "aligned: camera is delivering %ux%u but %ux%u was configured\n",
+                    bw, bh, c->width, c->height);
+            return ALIGNED_ERR_UNSUPPORTED;
+        }
         if (!c->running) {
             pthread_mutex_unlock(&c->lock);
             return ALIGNED_ERR_STATE;
@@ -364,29 +397,22 @@ static AVCaptureDevice *avf_pick_device(void)
 }
 
 /*
- * Find a device format with exactly the requested dimensions.  Exactness
- * matters: MA and MB must produce byte-identical geometry or nothing
- * downstream can be compared.
+ * macOS has no AVCaptureSessionPresetInputPriority -- that is iOS only -- so
+ * the device's activeFormat cannot be used to drive geometry here: attaching
+ * an input to a session with any ordinary preset reconfigures the device to
+ * suit the preset and discards whatever format we chose.  The supported macOS
+ * route is a matching session preset where one exists, plus explicit
+ * dimensions in the output's videoSettings, which pins the delivered buffer
+ * size regardless of what the sensor is doing.
  */
-static AVCaptureDeviceFormat *avf_pick_format(AVCaptureDevice *dev,
-                                              uint32_t w, uint32_t h, double fps)
+static AVCaptureSessionPreset avf_preset_for(uint32_t w, uint32_t h)
 {
-    AVCaptureDeviceFormat *best = nil;
-    for (AVCaptureDeviceFormat *f in dev.formats) {
-        CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(f.formatDescription);
-        if ((uint32_t)d.width != w || (uint32_t)d.height != h) {
-            continue;
-        }
-        for (AVFrameRateRange *r in f.videoSupportedFrameRateRanges) {
-            if (fps >= r.minFrameRate - 0.01 && fps <= r.maxFrameRate + 0.01) {
-                return f;
-            }
-        }
-        if (!best) {
-            best = f;   /* right size, cannot hit the rate; caller decides */
-        }
-    }
-    return best;
+    if (w == 320  && h == 240) return AVCaptureSessionPreset320x240;
+    if (w == 352  && h == 288) return AVCaptureSessionPreset352x288;
+    if (w == 640  && h == 480) return AVCaptureSessionPreset640x480;
+    if (w == 960  && h == 540) return AVCaptureSessionPreset960x540;
+    if (w == 1280 && h == 720) return AVCaptureSessionPreset1280x720;
+    return nil;
 }
 
 int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
@@ -414,26 +440,7 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
         if (!dev) {
             return ALIGNED_ERR_NOTFOUND;
         }
-        AVCaptureDeviceFormat *fmt = avf_pick_format(dev, width, height, fps);
-        if (!fmt) {
-            return ALIGNED_ERR_UNSUPPORTED;
-        }
-
         NSError *err = nil;
-        if ([dev lockForConfiguration:&err]) {
-            dev.activeFormat = fmt;
-            CMTime dur = CMTimeMake((int64_t)(1000000.0 / fps), 1000000);
-            /* Pin both ends so the sensor free-runs at a fixed rate rather
-             * than drifting with the auto-exposure algorithm. */
-            @try {
-                dev.activeVideoMinFrameDuration = dur;
-                dev.activeVideoMaxFrameDuration = dur;
-            } @catch (NSException *e) {
-                /* Some devices refuse; the nominal rate is advisory anyway. */
-            }
-            [dev unlockForConfiguration];
-        }
-
         AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:dev
                                                                             error:&err];
         if (!input) {
@@ -442,6 +449,12 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
 
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
         [session beginConfiguration];
+
+        AVCaptureSessionPreset preset = avf_preset_for(width, height);
+        if (preset && [session canSetSessionPreset:preset]) {
+            session.sessionPreset = preset;
+        }
+
         if (![session canAddInput:input]) {
             [session commitConfiguration];
             return ALIGNED_ERR_IO;
@@ -449,7 +462,17 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
         [session addInput:input];
 
         AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
-        output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(cvfmt) };
+        /*
+         * Naming the dimensions here, not just the pixel format, is what makes
+         * the delivered buffer size deterministic.  Without it the session's
+         * preset decides, and two laptops that negotiated differently would
+         * produce frames that cannot be compared.
+         */
+        output.videoSettings = @{
+            (id)kCVPixelBufferPixelFormatTypeKey : @(cvfmt),
+            (id)kCVPixelBufferWidthKey           : @(width),
+            (id)kCVPixelBufferHeightKey          : @(height),
+        };
         /* Never queue stale frames: a late frame is a frame that will not
          * pair with anything useful, and holding it delays the fresh one. */
         output.alwaysDiscardsLateVideoFrames = YES;
@@ -459,6 +482,24 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
         }
         [session addOutput:output];
         [session commitConfiguration];
+
+        /*
+         * Pin the frame rate at both ends so the sensor free-runs at a fixed
+         * cadence instead of drifting with the auto-exposure algorithm -- a
+         * variable frame rate would keep moving the phase we are trying to
+         * measure.  Devices are allowed to refuse; the rate is nominal anyway
+         * and the actual cadence is whatever the timestamps say it is.
+         */
+        if ([dev lockForConfiguration:&err]) {
+            CMTime dur = CMTimeMake((int64_t)(1000000.0 / fps), 1000000);
+            @try {
+                dev.activeVideoMinFrameDuration = dur;
+                dev.activeVideoMaxFrameDuration = dur;
+            } @catch (NSException *e) {
+                /* Not supported on this device or format; carry on. */
+            }
+            [dev unlockForConfiguration];
+        }
 
         avf_ctx *c = calloc(1, sizeof(*c));
         if (!c) {

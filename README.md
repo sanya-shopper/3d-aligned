@@ -1,0 +1,237 @@
+# aligned
+
+A small, portable C99 library for pairing camera frames captured on **two
+different Macs** by the instant the photons hit each sensor — not by when
+either program happened to receive the frame.
+
+Two MacBooks are joined by a USB-C cable. `BA` runs on **MA** and conducts;
+`BB` runs on **MB** and follows. Both grab frames from their built-in cameras,
+MB streams its frames to MA, and MA stores both sides and pairs them up. The
+experiment repeats, trying to increase the number of pairs that were captured
+very nearly simultaneously. At the end, `BA` prints where the pairs are and how
+many there were, and a small reader API lets another program walk them.
+
+```
+    MA (conductor)                              MB (follower)
+    ┌──────────────────────────┐                ┌─────────────────────────┐
+    │ BA                       │                │ BB                      │
+    │   conductor session  ◄───┼── TCP over ────┼──►  follower session    │
+    │   clock model            │   TB/USB4      │     frame source        │
+    │   matcher                │    bridge      │                         │
+    │   frame store (slabs)    │                └─────────────────────────┘
+    │   frame source           │
+    └───────────┬──────────────┘
+                ▼
+        run directory  ──►  aligned_reader API
+```
+
+## The hard part is not the plumbing
+
+Getting bytes across the cable is easy. Deciding *when a frame happened* is
+not, and that is what this library is about.
+
+**A frame's arrival time is nearly meaningless.** Between the photons and your
+`read()` there is sensor readout, an ISP, a USB or PCIe hop, a kernel driver,
+AVFoundation's own queueing, and your process's scheduling. That chain adds
+tens of milliseconds and it is not constant. At 30 fps a frame period is 33 ms,
+so pairing on arrival time can easily be a whole frame wrong.
+
+What we use instead is the `CMSampleBuffer` **presentation timestamp**, which
+AVFoundation stamps on the host clock near the point of capture. The library's
+`aligned_now()` is deliberately `mach_absolute_time()` scaled to nanoseconds —
+the very same clock — so a capture timestamp and a local clock reading can be
+subtracted directly, with no conversion in between to be subtly wrong about.
+
+**The two machines' clocks are unrelated.** Each Mac's monotonic clock starts
+at its own boot, so MB's timestamps are meaningless to MA until they are mapped
+into MA's domain. The library measures that mapping with NTP-style four-
+timestamp probes, keeps only the lowest-round-trip samples (the ones least
+distorted by queueing delay), and regresses offset against time to recover
+clock skew as well. Probes run before *and* after every capture window, so the
+fit brackets the frames it is used on.
+
+**What is left is honest error.** A round-trip probe cannot see one-way
+asymmetry: if the reply path is consistently slower than the request path by
+*d*, every offset estimate is wrong by *d/2*, and no amount of averaging fixes
+it. That is why the fit prefers the fastest probes, and why the run report
+prints the best round trip it saw — it is the bound on how well you can
+possibly know the offset. `tests/test_clock.c` asserts this error rather than
+pretending it is zero.
+
+## What it does with the frames
+
+**Pairing is optimal, not greedy.** Given MA's and MB's capture instants (both
+in MA's domain, both sorted), the matcher maximises how many pairs fall within
+`eps`, breaking ties by minimising total absolute error. Greedy
+nearest-neighbour is easy to beat: it will happily consume a frame that a later,
+tighter pair needed. Because the cost is `|ta − tb|` on two sorted sequences,
+an optimal matching is provably non-crossing, so an O(n·m) dynamic program
+finds the true optimum. `tests/test_match.c` checks it against brute-force
+enumeration on hundreds of random inputs.
+
+**Culling is bounded and safe.** During a trial, any MB frame older than MA's
+newest frame by more than the cull window can never find a partner — every
+future MA frame is later still. Those frames are dropped and their disk slots
+returned to a free list. Frames newer than that horizon are left alone, because
+their partner may not have arrived yet.
+
+**Repetition is a guided search, not a servo.** Two free-running sensors cannot
+be told to change phase. What you *can* do is restart a capture session, which
+re-seeds the phase. So after each trial the conductor measures the residual
+phase between the two timelines (as a circular mean over one frame period — a
+plain average would be wrong at the wrap) and arms the next trial with that
+offset subtracted. It converges when it converges; the best trial is kept
+regardless, and every trial's numbers are in `run.txt`.
+
+## Storage
+
+Space for the frames is reserved before the cameras start, not grown as the run
+proceeds — a run either has room for everything it promised or fails up front,
+rather than dying with the experiment half captured.
+
+Each side gets a preallocated **slab** of fixed-size slots. Because NV12 frames
+are a fixed size, a frame is just a slot index: random access is one `pread`,
+and culling is a slot handed back rather than a file rewrite.
+
+```
+<root>/run-<seconds>-<pid>/
+    run.txt              summary, per-trial table, and which trial won
+    trial-000/
+        ma.slab          preallocated: capacity x frame bytes
+        mb.slab
+        frames_ma.csv    slot -> metadata
+        frames_mb.csv    (timestamps here are mapped into MA's domain)
+        pairs.csv        the matched pairs, with raw and mapped timestamps
+```
+
+By default losing trials are deleted as the run proceeds, so peak disk use is
+about two trials. `--keep-all` keeps everything.
+
+## Building
+
+No dependencies beyond a C99 compiler and a POSIX system.
+
+```sh
+make            # library, binaries, tests
+make test       # the unattended suite
+make test-camera  # opens the real camera; prompts for access
+```
+
+`libaligned.a` is pure C99 + POSIX.1-2008. The Objective-C AVFoundation
+backend lives in `platform/source_avf.m` and is compiled into the binaries
+only, so the library itself stays portable.
+
+## Running it on two Macs
+
+See [`docs/two-macs.md`](docs/two-macs.md) for the full procedure, including
+how to bring up the Thunderbolt/USB4 bridge and find the address BB should
+dial.
+
+The short version:
+
+```sh
+# On MA
+./build/ba --frames 500 --trials 5
+
+# On MB, using the bridge address BA printed
+./build/bb --host 169.254.x.y
+```
+
+BA prints something like:
+
+```
+matched pairs directory : aligned-runs/run-1785992796-57464/trial-003
+matched pairs           : 487
+  within 2000 us        : 412
+mean |delta|            : 743.2 us
+max  |delta|            : 15980.1 us
+best of                 : 5 trial(s)
+```
+
+### A note on the cable
+
+Two MacBooks joined by an ordinary USB-C cable are both USB **hosts**. Neither
+can enumerate the other, so there is no raw bulk-transfer path — `libusb` and
+IOKit have nothing to open. What that cable *does* carry is the Thunderbolt/
+USB4 bridge, which macOS presents as a point-to-point network interface, and
+that is what this library uses. Raw USB would need a host-to-host bridge cable
+with a bridge chip in the middle; the `aligned_transport` vtable is where such
+a backend would slot in.
+
+## Using the pairs from your own program
+
+```c
+#include <aligned/store.h>
+
+static int on_pair(const aligned_pair_info *info,
+                   const void *a, const void *b,
+                   size_t frame_bytes, void *user)
+{
+    /* a and b are NV12 frames captured info->delta_ns apart.
+     * The buffers are valid for the duration of this call. */
+    printf("pair %zu: %+.3f ms apart\n", info->index, info->delta_ns / 1e6);
+    return 0;   /* non-zero stops the walk and is returned to the caller */
+}
+
+aligned_reader *r = NULL;
+if (aligned_reader_open(pairs_dir, &r) == ALIGNED_OK) {
+    aligned_reader_foreach(r, on_pair, NULL);
+    aligned_reader_close(r);
+}
+```
+
+`aligned_reader_info` and `aligned_reader_load` are there if you would rather
+index into the pairs than iterate them. `apps/aligned_dump.c` is a complete
+worked example.
+
+## Calibration
+
+`capture_ts` is the best estimate the software layer can make, but it is not
+the truth. Two residuals are unaccounted for:
+
+- macOS has no public API for the **exposure duration**, so the timestamp is
+  not shifted to the midpoint of integration. This term is nearly identical on
+  two machines running the same exposure, so it largely cancels in the MA−MB
+  difference that pairing depends on.
+- Per-device pipeline differences do **not** cancel.
+
+`--bias-us` on each binary subtracts a per-machine constant from every capture
+timestamp. Measure it once — point both cameras at a strobe or a flashing
+screen, run a trial, and look at the systematic offset in `pairs.csv` — then
+bake it in.
+
+## Layout
+
+| Path | What is in it |
+|------|---------------|
+| `include/aligned/` | the public API |
+| `src/clock.c` | monotonic time, clock probe fitting, domain conversion |
+| `src/match.c` | the optimal non-crossing matcher |
+| `src/store.c` | slabs, culling, manifests, the reader |
+| `src/proto.c` | wire encoding and framing |
+| `src/transport.c` | the vtable, TCP, and a socketpair for tests |
+| `src/source.c` | the source vtable and the synthetic camera |
+| `src/session.c` | the conductor and follower state machines |
+| `platform/source_avf.m` | AVFoundation capture (not in the library) |
+| `apps/` | BA, BB, and `aligned-dump` |
+| `tests/` | unit tests, two-process e2e, and the camera smoke test |
+
+## Testing
+
+`make test` is fully unattended and needs no camera:
+
+- `test_match` — the matcher, including a brute-force cross-check
+- `test_clock` — offset and skew recovery from synthetic probes, and the
+  asymmetry error bound
+- `test_proto` — exact wire layout, framing, and desynchronisation handling
+- `test_source` — the synthetic camera's cadence, jitter, drops and stamps
+- `test_store` — slabs, slot reuse, culling, and the write/read round trip
+- `test_e2e` — two real processes over a real socket, with the child's entire
+  clock domain shifted so it stands in for a second host honestly
+- `apps_e2e.sh` — the actual binaries, end to end, verified with
+  `aligned-dump`
+
+`make test-camera` is separate because it prompts for camera access. It checks
+the invariants the simulation cannot: that capture timestamps increase, that
+they precede arrival times, and that the gap between them is a real pipeline
+latency rather than zero.
