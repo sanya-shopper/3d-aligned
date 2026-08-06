@@ -405,6 +405,48 @@ static AVCaptureDevice *avf_pick_device(void)
  * dimensions in the output's videoSettings, which pins the delivered buffer
  * size regardless of what the sensor is doing.
  */
+static void avf_log_supported_rates(AVCaptureDevice *dev)
+{
+    fprintf(stderr, "aligned: supported frame rates for the active format:\n");
+    for (AVFrameRateRange *r in dev.activeFormat.videoSupportedFrameRateRanges) {
+        fprintf(stderr, "aligned:   %.3f .. %.3f fps\n",
+                r.minFrameRate, r.maxFrameRate);
+    }
+}
+
+/*
+ * Build the exact CMTime for a requested frame rate.
+ *
+ * Doing this naively bites hard.  CMTimeMake((int64_t)(1e6/30.0), 1000000) is
+ * 33333/1000000, which is 30.0003 fps -- a hair ABOVE the 30.000 maximum that
+ * a FaceTime camera reports, so AVFoundation rejects it outright and the rate
+ * never gets pinned at all.  At the endpoints of a supported range, use the
+ * CMTime the range itself publishes: it is exact by construction and cannot
+ * land outside itself.
+ */
+static CMTime avf_frame_duration(AVCaptureDevice *dev, double fps, int *ok)
+{
+    *ok = 0;
+    for (AVFrameRateRange *r in dev.activeFormat.videoSupportedFrameRateRanges) {
+        if (fps < r.minFrameRate - 1e-6 || fps > r.maxFrameRate + 1e-6) {
+            continue;
+        }
+        *ok = 1;
+        if (fabs(fps - r.maxFrameRate) < 1e-6) {
+            return r.minFrameDuration;   /* fastest rate == shortest duration */
+        }
+        if (fabs(fps - r.minFrameRate) < 1e-6) {
+            return r.maxFrameDuration;
+        }
+        double whole = round(fps);
+        if (fabs(fps - whole) < 1e-9) {
+            return CMTimeMake(1, (int32_t)whole);   /* exactly 1/N seconds */
+        }
+        return CMTimeMakeWithSeconds(1.0 / fps, 1000000);
+    }
+    return kCMTimeInvalid;
+}
+
 static AVCaptureSessionPreset avf_preset_for(uint32_t w, uint32_t h)
 {
     if (w == 320  && h == 240) return AVCaptureSessionPreset320x240;
@@ -484,21 +526,80 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
         [session commitConfiguration];
 
         /*
-         * Pin the frame rate at both ends so the sensor free-runs at a fixed
-         * cadence instead of drifting with the auto-exposure algorithm -- a
-         * variable frame rate would keep moving the phase we are trying to
-         * measure.  Devices are allowed to refuse; the rate is nominal anyway
-         * and the actual cadence is whatever the timestamps say it is.
+         * Pin the frame rate at BOTH ends so the sensor free-runs at a fixed
+         * cadence.  This is not cosmetic: leaving the maximum duration
+         * unpinned lets auto-exposure slow the camera down in dim light, and
+         * two cameras running at different rates make the relative phase
+         * sweep through the whole frame period -- which destroys the thing
+         * this library exists to measure.
          */
-        if ([dev lockForConfiguration:&err]) {
-            CMTime dur = CMTimeMake((int64_t)(1000000.0 / fps), 1000000);
-            @try {
-                dev.activeVideoMinFrameDuration = dur;
-                dev.activeVideoMaxFrameDuration = dur;
-            } @catch (NSException *e) {
-                /* Not supported on this device or format; carry on. */
-            }
-            [dev unlockForConfiguration];
+        int have_range = 0;
+        CMTime dur = avf_frame_duration(dev, fps, &have_range);
+        if (!have_range) {
+            fprintf(stderr, "aligned: %.3f fps is outside this camera's range at %ux%u.\n",
+                    fps, width, height);
+            avf_log_supported_rates(dev);
+            return ALIGNED_ERR_UNSUPPORTED;
+        }
+
+        if (![dev lockForConfiguration:&err]) {
+            fprintf(stderr, "aligned: cannot lock the camera for configuration\n");
+            return ALIGNED_ERR_IO;
+        }
+        NSString *pin_failure = nil;
+        @try {
+            dev.activeVideoMinFrameDuration = dur;
+            dev.activeVideoMaxFrameDuration = dur;
+        } @catch (NSException *e) {
+            pin_failure = e.reason;
+        }
+        [dev unlockForConfiguration];
+
+        if (pin_failure) {
+            /*
+             * Never swallow this.  A silently unpinned camera still produces
+             * frames, so the run appears to succeed while quietly measuring
+             * two sensors at different rates.
+             */
+            fprintf(stderr, "aligned: could not pin the frame rate: %s\n",
+                    pin_failure.UTF8String);
+            avf_log_supported_rates(dev);
+            return ALIGNED_ERR_UNSUPPORTED;
+        }
+
+        /*
+         * Trust nothing: read back what the device actually accepted.  The two
+         * ends fail differently and deserve different treatment.
+         *
+         * activeVideoMinFrameDuration is the rate CEILING and is enforced.  If
+         * the device would not take ours it has silently kept its own, so the
+         * rate we were asked for is not the rate that will be delivered --
+         * refuse rather than pretend.
+         *
+         * activeVideoMaxFrameDuration is the rate FLOOR and, on the built-in
+         * FaceTime camera, is accepted and then ignored: auto-exposure will
+         * still slow the sensor down in a dim scene.  Nothing here can detect
+         * that -- no frames have flowed yet -- so the real defence is the
+         * achieved-rate check the conductor runs every trial.
+         */
+        double got_min = CMTimeGetSeconds(dev.activeVideoMinFrameDuration);
+        double got_max = CMTimeGetSeconds(dev.activeVideoMaxFrameDuration);
+        double want    = CMTimeGetSeconds(dur);
+
+        if (fabs(got_min - want) > want * 0.01) {
+            fprintf(stderr,
+                    "aligned: this camera will not cap its rate at %.3f fps "
+                    "(it kept a %.4f ms minimum frame duration, i.e. up to "
+                    "%.2f fps)\n",
+                    fps, got_min * 1000.0, 1.0 / got_min);
+            avf_log_supported_rates(dev);
+            return ALIGNED_ERR_UNSUPPORTED;
+        }
+        if (fabs(got_max - want) > want * 0.01) {
+            fprintf(stderr,
+                    "aligned: warning -- camera kept a %.4f ms maximum frame "
+                    "duration, so it may run as slow as %.2f fps in dim light\n",
+                    got_max * 1000.0, 1.0 / got_max);
         }
 
         avf_ctx *c = calloc(1, sizeof(*c));

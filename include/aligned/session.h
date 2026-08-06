@@ -60,6 +60,15 @@ typedef struct {
     uint32_t   mb_frames_culled;
     uint32_t   pairs;
     uint32_t   pairs_tight;
+    /*
+     * Rate each camera actually achieved, from the median gap between its own
+     * capture timestamps.  Requested rate and delivered rate are different
+     * things -- a camera that quietly drops to a slower rate makes the two
+     * sensors beat against each other, and without this you see only the
+     * consequence (few tight pairs) and not the cause.
+     */
+    double     ma_fps;
+    double     mb_fps;
     double     mean_abs_ns;
     int64_t    max_abs_ns;
     aligned_ns residual_phase_ns;

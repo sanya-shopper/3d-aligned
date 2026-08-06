@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "source_avf.h"
 
@@ -107,11 +108,36 @@ int main(void)
         check(monotonic, "capture timestamps strictly increase");
 
         double mean_iv = sum_iv / (double)(got - 1);
+        double nominal = 1e9 / FPS;
         printf("frame interval: mean %.3f ms (min %.3f, max %.3f); nominal %.3f\n",
                mean_iv / 1e6, min_iv / 1e6, max_iv / 1e6, 1000.0 / FPS);
-        /* Cameras negotiate; a 2x deviation means we did not get what we asked. */
-        check(mean_iv > 1e9 / FPS / 2.0 && mean_iv < 1e9 / FPS * 2.0,
-              "mean frame interval is close to the requested rate");
+        printf("achieved rate : %.2f fps (requested %.2f)\n", 1e9 / mean_iv, FPS);
+
+        /*
+         * Ten percent, not a factor of two.  A camera running at 23 fps when
+         * asked for 30 is not "close enough": if the other machine's camera
+         * holds 30, the two sensors beat against each other and the relative
+         * phase sweeps the entire frame period, which is precisely the thing
+         * that makes simultaneous capture impossible.  An earlier version of
+         * this test allowed 2x and cheerfully reported "passed" on exactly
+         * that failure.
+         */
+        int rate_ok = fabs(mean_iv - nominal) <= nominal * 0.10;
+        check(rate_ok, "achieved frame rate is within 10% of the requested rate");
+        if (!rate_ok) {
+            printf("\n"
+                "  The camera is not holding the requested rate.  On the built-in\n"
+                "  FaceTime camera this is almost always LIGHTING: auto-exposure\n"
+                "  lengthens the exposure in a dim scene and the frame rate falls\n"
+                "  to match.  macOS accepts activeVideoMaxFrameDuration but does\n"
+                "  not enforce it, so there is no software fix -- only the rate\n"
+                "  ceiling is honoured.\n"
+                "\n"
+                "  Add light (a lamp, a window, or a bright white window on screen\n"
+                "  pointed at the camera) and run this again.  Both machines need\n"
+                "  to report close to %.2f fps before a run is worth starting.\n",
+                FPS);
+        }
 
         double sum_lat = 0, min_lat = 1e18, max_lat = -1e18;
         int all_positive = 1;

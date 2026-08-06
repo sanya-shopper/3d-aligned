@@ -145,6 +145,35 @@ static int clock_round(aligned_transport *t, int probes, sample_bag *bag, int ve
     return ALIGNED_OK;
 }
 
+static int ns_cmp(const void *pa, const void *pb)
+{
+    aligned_ns a = *(const aligned_ns *)pa, b = *(const aligned_ns *)pb;
+    return (a > b) - (a < b);
+}
+
+/*
+ * Achieved frame rate from the median gap between consecutive timestamps.
+ * Median, not mean, so a few dropped frames widen one gap without dragging
+ * the estimate: we want the cadence the sensor actually ran at.
+ */
+static double achieved_fps(const aligned_ns *ts, size_t n)
+{
+    if (n < 3) {
+        return 0.0;
+    }
+    aligned_ns *gaps = calloc(n - 1, sizeof(*gaps));
+    if (!gaps) {
+        return 0.0;
+    }
+    for (size_t i = 1; i < n; i++) {
+        gaps[i - 1] = ts[i] - ts[i - 1];
+    }
+    qsort(gaps, n - 1, sizeof(*gaps), ns_cmp);
+    aligned_ns med = gaps[(n - 1) / 2];
+    free(gaps);
+    return med > 0 ? (double)ALIGNED_S / (double)med : 0.0;
+}
+
 /* ------------------------------------------------- MA's own capture loop */
 
 typedef struct {
@@ -309,12 +338,14 @@ static int write_run_summary(const char *run_dir, const aligned_conductor_cfg *c
     fprintf(f, "  probes retained         : %d\n", rep->clock.nsamples);
 
     fprintf(f, "\nper-trial results\n");
-    fprintf(f, "%-6s %8s %8s %8s %8s %12s %12s %12s\n",
-            "trial", "ma", "mb", "culled", "pairs", "tight", "mean|dt|ns", "nudge_ns");
+    fprintf(f, "%-6s %7s %8s %7s %8s %7s %7s %8s %11s %11s\n",
+            "trial", "ma", "ma_fps", "mb", "mb_fps", "culled", "pairs",
+            "tight", "mean|dt|ns", "nudge_ns");
     for (uint32_t i = 0; i < rep->trials_run; i++) {
         const aligned_trial_report *tr = &rep->trials[i];
-        fprintf(f, "%-6u %8u %8u %8u %8u %12u %12.0f %12lld\n",
-                tr->trial, tr->ma_frames, tr->mb_frames_received,
+        fprintf(f, "%-6u %7u %8.2f %7u %8.2f %7u %7u %8u %11.0f %11lld\n",
+                tr->trial, tr->ma_frames, tr->ma_fps,
+                tr->mb_frames_received, tr->mb_fps,
                 tr->mb_frames_culled, tr->pairs, tr->pairs_tight,
                 tr->mean_abs_ns, (long long)tr->start_nudge_ns);
     }
@@ -680,6 +711,30 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
         tr->pairs_tight  = (uint32_t)m.n_tight;
         tr->mean_abs_ns  = m.mean_abs_ns;
         tr->max_abs_ns   = m.max_abs_ns;
+        tr->ma_fps       = achieved_fps(ma_ts, nma);
+        tr->mb_fps       = achieved_fps(mb_ts, nmb);
+
+        /*
+         * Two cameras at different rates cannot be fixed by any amount of
+         * retrying: their relative phase sweeps the whole frame period, so
+         * only the fraction of pairs that happen to fall near a crossing will
+         * ever be tight.  Say so plainly rather than letting the operator
+         * infer it from a disappointing tight count.
+         */
+        if (tr->ma_fps > 0 && tr->mb_fps > 0) {
+            double rel = (tr->ma_fps - tr->mb_fps) / tr->mb_fps;
+            if (rel < 0) {
+                rel = -rel;
+            }
+            if (rel > 0.01) {
+                logf_if(cfg.verbose,
+                    "  WARNING: cameras are running at different rates "
+                    "(MA %.2f fps, MB %.2f fps, %.1f%% apart).\n"
+                    "           Their relative phase will sweep the whole frame "
+                    "period, so retrying cannot help.\n",
+                    tr->ma_fps, tr->mb_fps, rel * 100.0);
+            }
+        }
 
         aligned_ns phase = 0;
         if (aligned_match_residual_phase(&m, period, &phase) == ALIGNED_OK) {
@@ -698,9 +753,10 @@ int aligned_conductor_run(aligned_transport *t, aligned_source *local,
                                      mb_raw_sorted, cfg.match_eps_ns, cfg.tight_ns);
 
         logf_if(cfg.verbose,
-                "  ma=%u mb=%u culled=%u -> %zu pairs (%zu within %lld us), "
-                "mean |dt| %.0f us, phase %+lld us\n",
-                tr->ma_frames, tr->mb_frames_received, tr->mb_frames_culled,
+                "  ma=%u @%.2ffps  mb=%u @%.2ffps  culled=%u -> %zu pairs "
+                "(%zu within %lld us), mean |dt| %.0f us, phase %+lld us\n",
+                tr->ma_frames, tr->ma_fps, tr->mb_frames_received, tr->mb_fps,
+                tr->mb_frames_culled,
                 m.npairs, m.n_tight, (long long)(cfg.tight_ns / 1000),
                 m.mean_abs_ns / 1000.0, (long long)(phase / 1000));
 
