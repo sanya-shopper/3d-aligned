@@ -39,6 +39,11 @@ typedef struct {
     int        geometry_error;
     uint32_t   bad_width, bad_height;
 
+    /* Scene statistics lifted from the camera's own metadata; see
+     * aligned_avf_scene_stats(). */
+    double     lux, ae_average, ae_target;
+    int        have_stats;
+
     /* Retained by the Objective-C wrapper below; void* to keep this struct C. */
     void *session;
     void *output;
@@ -46,6 +51,14 @@ typedef struct {
     void *queue;
     void *device;
 } avf_ctx;
+
+/*
+ * The most recently created context, for aligned_avf_scene_stats().  A file
+ * static is honest here: BA and BB each open exactly one camera, and the
+ * alternative -- threading a handle through the portable frame-source API --
+ * would put a macOS concept into a header that is meant to stay C99.
+ */
+static avf_ctx *g_last_ctx;
 
 /* ------------------------------------------------------------- delegate - */
 
@@ -107,6 +120,32 @@ typedef struct {
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!img) {
         return;
+    }
+
+    /*
+     * Sample the scene statistics occasionally rather than every frame:
+     * copying the attachment dictionary allocates, and auto-exposure moves
+     * far slower than 30 Hz, so once every half second tells us everything.
+     */
+    if ((c->seq % 15) == 0) {
+        CFDictionaryRef att = CVBufferCopyAttachments(img, kCVAttachmentMode_ShouldPropagate);
+        if (att) {
+            NSDictionary *meta = ((__bridge NSDictionary *)att)[@"MetadataDictionary"];
+            if (meta) {
+                NSNumber *lux = meta[@"LuxLevel"];
+                NSNumber *avg = meta[@"AEAverage"];
+                NSNumber *tgt = meta[@"AETarget"];
+                if (lux || avg || tgt) {
+                    pthread_mutex_lock(&c->lock);
+                    if (lux) c->lux        = lux.doubleValue;
+                    if (avg) c->ae_average = avg.doubleValue;
+                    if (tgt) c->ae_target  = tgt.doubleValue;
+                    c->have_stats = 1;
+                    pthread_mutex_unlock(&c->lock);
+                }
+            }
+            CFRelease(att);
+        }
     }
 
     /*
@@ -320,6 +359,9 @@ static int avf_info(void *vctx, uint32_t *w, uint32_t *h, uint32_t *format,
 static void avf_destroy(void *vctx)
 {
     avf_ctx *c = vctx;
+    if (g_last_ctx == c) {
+        g_last_ctx = NULL;
+    }
     AVCaptureSession *session = (__bridge_transfer AVCaptureSession *)c->session;
     if (session.running) {
         [session stopRunning];
@@ -631,7 +673,25 @@ int aligned_avf_source_new(uint32_t width, uint32_t height, uint32_t format,
             avf_destroy(c);
             return ALIGNED_ERR_NOMEM;
         }
+        g_last_ctx = c;
         *out = src;
         return ALIGNED_OK;
     }
+}
+
+int aligned_avf_scene_stats(double *lux, double *ae_average, double *ae_target)
+{
+    avf_ctx *c = g_last_ctx;
+    if (!c) {
+        return ALIGNED_ERR_NOTFOUND;
+    }
+    pthread_mutex_lock(&c->lock);
+    int have = c->have_stats;
+    if (have) {
+        if (lux)        *lux        = c->lux;
+        if (ae_average) *ae_average = c->ae_average;
+        if (ae_target)  *ae_target  = c->ae_target;
+    }
+    pthread_mutex_unlock(&c->lock);
+    return have ? ALIGNED_OK : ALIGNED_ERR_NOTFOUND;
 }

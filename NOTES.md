@@ -295,6 +295,55 @@ enumerate the other" is false — one of them does act as a device.
 (110 Mbps). Large-packet RTT suggests headroom but does not prove the
 sustained rate; measuring it needs a listener on the far side.
 
+### 2026-08-06 — First real two-Mac run: rate mismatch, not phase
+
+The run completed (386 pairs) but only 47 were within 2 ms, and every trial
+was identical — the retry loop achieved nothing. Diagnosis, in order:
+
+- Deltas ramp **linearly** across each trial (+3873 to −11738 µs over 16 s) and
+  the histogram over one frame period is flat. That is a *rate* difference, not
+  a phase offset.
+- Measured in each machine's own clock: **MA 23.12 fps, MB 29.99 fps**. Every
+  one of MA's 386 gaps was 43.2–43.3 ms — none at 33.3 or 66.7 — so this was a
+  genuinely slower sensor, not dropped frames.
+
+Three causes, nested:
+
+1. **My bug.** `CMTimeMake((int64_t)(1e6/30.0), 1000000)` truncates to
+   `33333/1000000` = 30.0003 fps, fractionally above the camera's reported
+   30.000 maximum. AVFoundation threw; a bare `@try/@catch` swallowed it; the
+   rate was never pinned. Fixed: durations now come from the
+   `AVFrameRateRange`'s own exact `CMTime` at the endpoints, and a refused pin
+   is reported.
+
+2. **A macOS limitation that the fix does not remove.** Verified by probe on
+   this FaceTime HD camera (macOS 26.5.2): `activeVideoMinFrameDuration` (the
+   rate *ceiling*) is enforced; `activeVideoMaxFrameDuration` (the *floor*) is
+   accepted and ignored; and the minimum cannot be raised at all — requesting
+   20 fps reads back as `min=33.3333, max=50.0`. So the delivered rate is set
+   by auto-exposure, not by the caller.
+
+   Confirmed from the camera's own `MetadataDictionary`: at 23.12 fps,
+   `AEAverage=168` against `AETarget=210` (under-lit, gain applied); later at
+   29.98 fps, `AEAverage=201` against `AETarget=215`. Same ~123 lux both times
+   — what moved was how close AE was to its target. **Frame rate follows
+   auto-exposure**; there is no software override.
+
+3. **The smoke test hid it.** Its rate check allowed a 2x deviation, so it
+   reported "passed" at 23 fps — the single most misleading thing in the
+   project, and precisely the check that existed to catch this. Tightened to
+   10%, and it now prints lux / AE-average / AE-target so the operator can
+   watch the cause rather than infer it.
+
+**Consequences for the design.** The retry loop assumes the two sensors run at
+the same rate and differ only in phase. When rates differ, relative phase
+sweeps the whole frame period and no nudge can help — so the conductor now
+measures each camera's achieved rate every trial, prints it, and warns
+explicitly when they disagree by more than 1%.
+
+The clock machinery was never implicated: 273 µs best round trip, 20 µs fit
+residual, 386 of 387 MA frames paired.
+
 ### What is *not* verified
 
 - **The two-Mac run itself.** Never executed; no second machine here. The

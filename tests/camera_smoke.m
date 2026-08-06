@@ -113,6 +113,14 @@ int main(void)
                mean_iv / 1e6, min_iv / 1e6, max_iv / 1e6, 1000.0 / FPS);
         printf("achieved rate : %.2f fps (requested %.2f)\n", 1e9 / mean_iv, FPS);
 
+        double lux = 0, ae_avg = 0, ae_tgt = 0;
+        int have_scene = aligned_avf_scene_stats(&lux, &ae_avg, &ae_tgt) == ALIGNED_OK;
+        if (have_scene) {
+            printf("scene         : %.0f lux, auto-exposure at %.0f of a %.0f target%s\n",
+                   lux, ae_avg, ae_tgt,
+                   ae_avg < ae_tgt * 0.95 ? "  <-- under-lit" : "");
+        }
+
         /*
          * Ten percent, not a factor of two.  A camera running at 23 fps when
          * asked for 30 is not "close enough": if the other machine's camera
@@ -137,6 +145,11 @@ int main(void)
                 "  pointed at the camera) and run this again.  Both machines need\n"
                 "  to report close to %.2f fps before a run is worth starting.\n",
                 FPS);
+            if (have_scene) {
+                printf(
+                "\n  Watch the scene line as you add light: auto-exposure should\n"
+                "  climb toward its target, and the frame rate should follow.\n");
+            }
         }
 
         double sum_lat = 0, min_lat = 1e18, max_lat = -1e18;
