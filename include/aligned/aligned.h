@@ -59,6 +59,16 @@ typedef int64_t aligned_ns;
 #define ALIGNED_S  ((aligned_ns)1000000000)
 
 aligned_ns aligned_now(void);          /* monotonic, host-local */
+
+/*
+ * Shift this process's whole monotonic domain.  This exists so that two
+ * processes on ONE machine can stand in for two hosts with genuinely
+ * unrelated clocks: everything downstream -- capture timestamps, clock
+ * probe replies, start deadlines -- moves together, which is precisely what
+ * makes the simulation faithful rather than a special case in the code under
+ * test.  Defaults to no shift; production binaries never call it.
+ */
+void aligned_clock_set_simulation(aligned_ns offset_ns, double skew);
 aligned_ns aligned_wall_ns(void);      /* realtime, for naming runs only */
 void       aligned_sleep_ns(aligned_ns duration);
 void       aligned_sleep_until(aligned_ns deadline);
