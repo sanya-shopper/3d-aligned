@@ -38,7 +38,8 @@ here should depend on, or be depended on by, sibling repos.
 |------|----------|-----------|
 | 2026-08-06 | Fresh git repo initialized in `/Users/thv/Claude/Projects/aligned` | Requested at session start; work should be versioned from the first commit. |
 | 2026-08-06 | Chat context tracked in `NOTES.md` at repo root | Keeps session context durable and reviewable in git history rather than living only in a conversation. |
-| 2026-08-06 | **Transport: TCP over the Thunderbolt/USB4 bridge interface**, behind a `aligned_transport` vtable, with a `socketpair` backend for tests | Two MacBooks on a plain USB-C cable are both USB *hosts*; neither can enumerate the other, so there is no raw bulk-transfer path. The same cable does carry the TB/USB4 bridge, which macOS exposes as a point-to-point network interface. Raw USB would require a host-to-host bridge cable with a bridge chip. The vtable keeps that door open. |
+| 2026-08-06 | **Transport: TCP over whatever network interface the cable produces**, behind an `aligned_transport` vtable, with a `socketpair` backend for tests | A Mac-to-Mac USB-C cable surfaces as a network interface either way, so sockets are the natural API. **Corrected later the same day** — see the 2026-08-06 hardware finding below; the original rationale for this decision was wrong even though the decision itself was right. |
+| 2026-08-06 | Operator-facing interface hints key off a **self-assigned `169.254.x.y` address**, not the interface name | The NCM peer link appears as an ordinary `enN` with nothing in its name identifying it as the cable, so name matching (`bridge*`) missed the interface that actually worked. A self-assigned address is the real signature of two machines wired together with no DHCP between them. |
 | 2026-08-06 | **Capture lives outside the core**: pure C99 library exposes a frame-source vtable; the AVFoundation backend is a thin Objective-C file compiled into `BA`/`BB` only | AVFoundation is Objective-C, so it cannot live inside a portable C99 core. Keeping it in the binaries preserves the library's portability claim and lets tests substitute a synthetic source. |
 | 2026-08-06 | **Default payload: raw NV12 640x480** (460 800 B/frame; 500 frames ≈ 230 MB/side) | Chosen for byte-exact determinism and no codec dependency. The library itself stays format-agnostic — frames are opaque bytes plus metadata — so this is only what `BA`/`BB` request from the camera. |
 | 2026-08-06 | **Test scope: simulated two-process e2e (unattended) + a gated single-camera smoke test** | Only one machine is available here, so the real two-Mac run cannot be automated. The simulated harness runs both roles as real processes over a real socket with injected clock offset, skew, jitter and drops. The camera smoke test exercises the AVFoundation shim but triggers a TCC permission prompt, so it is a separate, explicitly-invoked target. |
@@ -245,6 +246,54 @@ side, 640×480 NV12, 30 fps, two trials, injected 123.456 s clock offset,
 33.355 ms mean interval against 33.333 nominal, and **30.9 ms mean delivery
 latency**. That last number is the justification for the whole project — it is
 how far a frame's arrival is from its capture, against a 33 ms frame period.
+
+### 2026-08-06 — Hardware finding: the cable is USB NCM, not Thunderbolt
+
+The second Mac was wired up and the link inspected. **A claim I made at design
+time was wrong**, and it is worth recording precisely because the conclusion
+drawn from it happened to be right anyway.
+
+**What I said:** two MacBooks on an ordinary USB-C cable are both USB *hosts*,
+neither can enumerate the other, so there is no raw bulk-transfer path and the
+only option is the Thunderbolt/USB4 bridge.
+
+**What is actually true:** Apple Silicon Macs can put a USB-C port into
+*device* mode. A cable that carries USB without negotiating Thunderbolt still
+produces a working point-to-point link, as USB CDC-NCM. So "neither can
+enumerate the other" is false — one of them does act as a device.
+
+**Measured on this pair:**
+
+| Property | Value |
+|----------|-------|
+| Thunderbolt/USB4 | both buses report `No device connected` |
+| `bridge0` | exists (members `en1`, `en2`), status **inactive**, no address |
+| Active interface | `en8`, self-assigned `169.254.188.172`, MTU 1500 |
+| Drivers | `AppleUSBNCMControl`, `AppleUSBNCMData`, `AppleUSBCDCCompositeDevice` |
+| Peer | `brc0s-macbook-air.local` at `169.254.150.24` |
+| RTT, 64 B | min **0.851 ms**, mean 1.272 ms, max 1.532 ms, 0 % loss over 50 |
+| RTT, 1400 B | min 0.975 ms, mean 1.340 ms — barely worse, so bandwidth is not tight at this size |
+| Peer open TCP ports | none of 22/445/548/631/3283/5900/7000 |
+
+**Consequences:**
+
+1. The transport decision stands, and is now *confirmed* rather than merely
+   reasoned: the link is a network interface, TCP works over it directly.
+2. **A real bug was exposed.** `app_print_interfaces()` only flagged
+   `bridge*`, so it would have pointed the operator away from `en8` — the one
+   interface that works here. Now fixed to flag self-assigned addresses.
+3. The min RTT of 0.851 ms is the practical bound on clock agreement over this
+   link. Because a round-trip probe cannot observe one-way asymmetry, the
+   offset error can reach half the imbalance. Against a 33 ms frame period and
+   a 2 ms tight threshold this is comfortable, but it is roughly 16x worse than
+   the 53 µs loopback figure the synthetic full-scale run enjoyed, so expect
+   real-hardware deltas well above that run's 76 µs mean.
+4. No SSH on the peer, so the other Mac cannot be driven from here; the real
+   two-Mac run still needs someone to start `BB` on it by hand.
+
+**Still unmeasured:** throughput. 640x480 NV12 at 30 fps needs 13.8 MB/s
+(110 Mbps). Large-packet RTT suggests headroom but does not prove the
+sustained rate; measuring it needs a listener on the far side.
 
 ### What is *not* verified
 

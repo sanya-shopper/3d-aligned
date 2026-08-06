@@ -204,13 +204,26 @@ int app_make_source(const app_src_opts *o, aligned_source **out)
 }
 
 /*
- * macOS names the Thunderbolt/USB4 peer-to-peer link "bridge0" (and shows
- * per-port "enN" members).  Flagging it saves the operator from guessing
- * which of half a dozen addresses BB should dial.
+ * Two different things can carry a Mac-to-Mac cable, and the operator needs
+ * to be told which address to dial:
+ *
+ *   - The Thunderbolt bridge, which macOS names "bridge0".
+ *   - A USB CDC-NCM peer link, which appears as an ordinary "enN" with no
+ *     hint in its name that it is the cable at all.
+ *
+ * The NCM case cannot be recognised from the interface name, so fall back to
+ * the signature that actually distinguishes a direct cable: a self-assigned
+ * IPv4 link-local address, which is what you get when two machines are wired
+ * together with no DHCP server between them.
  */
 static int looks_like_bridge(const char *ifname)
 {
     return strncmp(ifname, "bridge", 6) == 0;
+}
+
+static int is_ipv4_link_local(int family, const char *host)
+{
+    return family == AF_INET && strncmp(host, "169.254.", 8) == 0;
 }
 
 void app_print_interfaces(FILE *f)
@@ -219,7 +232,7 @@ void app_print_interfaces(FILE *f)
     if (getifaddrs(&list) != 0) {
         return;
     }
-    fprintf(f, "local addresses (BB should dial the bridge one):\n");
+    fprintf(f, "local addresses (BB should dial the one on the cable):\n");
     for (struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr) {
             continue;
@@ -238,8 +251,13 @@ void app_print_interfaces(FILE *f)
                         NI_NUMERICHOST) != 0) {
             continue;
         }
-        fprintf(f, "  %-10s %-46s%s\n", ifa->ifa_name, host,
-                looks_like_bridge(ifa->ifa_name) ? "  <-- Thunderbolt/USB4 bridge" : "");
+        const char *tag = "";
+        if (looks_like_bridge(ifa->ifa_name)) {
+            tag = "  <-- Thunderbolt/USB4 bridge";
+        } else if (is_ipv4_link_local(fam, host)) {
+            tag = "  <-- self-assigned: likely the direct cable";
+        }
+        fprintf(f, "  %-10s %-46s%s\n", ifa->ifa_name, host, tag);
     }
     freeifaddrs(list);
 }

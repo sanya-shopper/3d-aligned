@@ -13,36 +13,81 @@ Connect the two Macs with a USB-C cable. It must be a cable that carries data �
 many charge-only cables look identical and will leave you debugging software
 that is working fine.
 
-> **Why not raw USB?** Both Macs are USB *hosts*. Neither can enumerate the
-> other, so there is no bulk-transfer endpoint to open and `libusb`/IOKit have
-> nothing to work with. What the cable does carry is the Thunderbolt/USB4
-> bridge, which macOS exposes as a point-to-point network interface. That is
-> what `aligned` uses. A genuine raw-USB path would need a host-to-host bridge
-> cable with a bridge chip; `aligned_transport` is the seam where such a
-> backend would attach.
+The link will come up as **one of two things**, and you need to know which,
+because they are different interfaces:
 
-On **both** machines, check that the bridge came up:
+| Link | Interface | When you get it |
+|------|-----------|-----------------|
+| Thunderbolt/USB4 bridge | `bridge0` | The cable and both machines negotiate Thunderbolt |
+| USB CDC-NCM peer link | an ordinary `enN` | The cable carries USB but not Thunderbolt |
+
+The second case surprises people. Apple Silicon Macs can put a USB-C port into
+*device* mode, so even a cable that never negotiates Thunderbolt gives you a
+working point-to-point network link, driven by `AppleUSBNCMControl` and
+`AppleUSBNCMData`. Nothing in the interface name says "this is the cable".
+
+> **Why not raw USB?** Either way the link surfaces as a network interface, so
+> sockets are the natural API. Underneath, the device-mode endpoints belong to
+> Apple's NCM driver; a raw bulk-transfer backend would have to displace it.
+> `aligned_transport` is the seam where such a backend would attach if it were
+> ever worth doing.
+
+### Finding the right interface
+
+Check Thunderbolt first:
 
 ```sh
-ifconfig bridge0
+ifconfig bridge0                       # UP with an address?
+system_profiler SPThunderboltDataType  # "No device connected" means no TB link
 ```
 
-You want a `bridge0` (or similar) interface that is `UP` and has an address.
-If there is no address, macOS has not assigned link-local addressing yet:
+If Thunderbolt reports no device, look for the NCM interface instead. The
+reliable signature is a **self-assigned `169.254.x.y` address** on an
+interface that is not your Wi-Fi:
 
-- System Settings → Network → **Thunderbolt Bridge**
-- Set "Configure IPv4" to **Using DHCP**, and let it fall back to a
-  `169.254.x.y` self-assigned address. That is normal and works fine.
+```sh
+ifconfig | grep -B4 '169\.254\.'
+```
+
+To confirm it is really the cable and find the other Mac in one step, ask the
+link who is on it:
+
+```sh
+ping6 -c 3 -I <iface> ff02::1     # all-nodes multicast; the peer answers
+arp -a -i <iface>                 # now shows the peer's name and IPv4
+```
+
+A healthy direct link looks like this — note the sub-millisecond round trip
+and the peer's hostname appearing in the ARP table:
+
+```
+16 bytes from fe80::1008:3ed8:b392:26a8%en8, icmp_seq=0 hlim=64 time=0.789 ms
+brc0s-macbook-air.local (169.254.150.24) at a2:e0:50:6:2b:dc on en8 [ethernet]
+```
+
+`BA` also prints the candidates itself at startup and flags anything holding a
+self-assigned address.
+
+If Thunderbolt Bridge exists but has no address: System Settings → Network →
+**Thunderbolt Bridge** → set "Configure IPv4" to **Using DHCP** and let it fall
+back to a `169.254.x.y` self-assigned address. That is normal and works fine.
 
 Confirm the two can see each other before involving `aligned` at all:
 
 ```sh
-# on MB, using MA's bridge address
-ping -c 3 169.254.x.y
+# on MB, using MA's address on the cable interface
+ping -c 20 169.254.x.y
 ```
 
 If ping fails, stop here. Nothing downstream will work and the failure will be
 much harder to read once two cameras are involved.
+
+Note the **minimum** round trip it reports. That number bounds how well the two
+clocks can be related: a round-trip probe cannot see one-way asymmetry, so the
+clock offset error can be as much as half the imbalance. On a measured NCM link
+between two MacBook Airs the minimum was 0.851 ms, which is comfortable against
+a 33 ms frame period but is not nothing — it is why `--tight-us` defaults to
+2000 rather than something heroic.
 
 ## 2. Grant camera access
 

@@ -2,13 +2,18 @@
  * Byte-stream transport between the two hosts.
  *
  * The session code only ever sees this vtable, so the physical link is a
- * swappable detail.  Two backends ship: TCP (what actually runs over the
- * Thunderbolt/USB4 bridge that a USB-C cable between two Macs provides) and a
- * socketpair, used by tests to exercise the protocol without a network.
+ * swappable detail.  Two backends ship: TCP and a socketpair, the latter used
+ * by tests to exercise the protocol without a network.
  *
- * A raw-USB backend would slot in here unchanged, but note that it needs a
- * host-to-host bridge cable: two Macs joined by an ordinary USB-C cable are
- * both USB hosts and cannot enumerate each other.
+ * A USB-C cable between two Macs presents itself to userspace as a network
+ * interface either way -- as a Thunderbolt bridge ("bridge0") when the link
+ * negotiates Thunderbolt/USB4, or as a USB CDC-NCM peer link (an ordinary
+ * "enN") when it does not.  Both are reachable with plain sockets, which is
+ * why TCP is the shipping backend.
+ *
+ * Going underneath that to raw USB bulk transfers would mean displacing
+ * Apple's own NCM driver, which owns the device-mode endpoints.  The vtable
+ * is where such a backend would attach if it were ever worth doing.
  */
 #ifndef ALIGNED_TRANSPORT_H
 #define ALIGNED_TRANSPORT_H

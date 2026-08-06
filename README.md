@@ -150,13 +150,31 @@ best of                 : 5 trial(s)
 
 ### A note on the cable
 
-Two MacBooks joined by an ordinary USB-C cable are both USB **hosts**. Neither
-can enumerate the other, so there is no raw bulk-transfer path — `libusb` and
-IOKit have nothing to open. What that cable *does* carry is the Thunderbolt/
-USB4 bridge, which macOS presents as a point-to-point network interface, and
-that is what this library uses. Raw USB would need a host-to-host bridge cable
-with a bridge chip in the middle; the `aligned_transport` vtable is where such
-a backend would slot in.
+A USB-C cable between two Macs can come up as one of two different links, and
+which one you get depends on the cable and the machines:
+
+- **Thunderbolt/USB4 bridge.** macOS presents this as `bridge0`, aggregating
+  the Thunderbolt port interfaces.
+- **USB CDC-NCM peer link.** Apple Silicon Macs can put a USB-C port into
+  device mode, so a cable that carries USB but does not negotiate Thunderbolt
+  still produces a working point-to-point network link — driven by
+  `AppleUSBNCMControl`/`AppleUSBNCMData`. It shows up as an ordinary `enN`
+  interface with nothing in the name to tell you it is the cable.
+
+Either way the link reaches userspace as a network interface, which is why
+this library speaks TCP over it. Going underneath that to raw USB bulk
+transfers would mean displacing Apple's NCM driver, which owns the device-mode
+endpoints; `aligned_transport` is the seam where such a backend would attach.
+
+Because the NCM case is not identifiable by interface name, `BA` flags any
+interface holding a self-assigned `169.254.x.y` address as a likely direct
+cable — that is the real signature of two machines wired together with no DHCP
+between them.
+
+Measured on one such NCM link between two MacBook Airs: **0.851 ms minimum
+round trip**, 1.27 ms mean, no loss. That minimum is the figure that matters,
+because it bounds how precisely the two clocks can be related — see
+`run.txt`'s `best round trip` line.
 
 ## Using the pairs from your own program
 
