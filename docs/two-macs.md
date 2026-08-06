@@ -135,17 +135,25 @@ cd ~/Downloads
 # AirDrop tags every received file as quarantined.  Gatekeeper will refuse to
 # run an unsigned command-line binary that carries that tag -- you get
 # "cannot be opened because the developer cannot be verified", and there is no
-# Open Anyway button for a CLI tool.  Strip it:
-xattr -d com.apple.quarantine bb camera_smoke
-
-# AirDrop does not reliably preserve the executable bit.
-chmod +x bb camera_smoke
+# Open Anyway button for a CLI tool.  Strip it, and restore the executable
+# bit, which AirDrop does not reliably preserve:
+xattr -c bb camera_smoke && chmod +x bb camera_smoke
 
 ./bb --help          # should print usage
 ```
 
-If `xattr -d` reports "No such xattr", the tag was not applied — that is fine,
-carry on. To see what is actually attached: `xattr -l bb`.
+`xattr -c` clears every extended attribute and succeeds quietly when there is
+nothing to clear, which is why it is preferable here to
+`xattr -d com.apple.quarantine` — that form fails with "No such xattr" when
+the tag is absent and breaks the `&&` chain.
+
+If something still refuses to run, these three isolate which step failed:
+
+```sh
+xattr -l bb      # silent means the quarantine tag is gone
+ls -l bb         # want -rwxr-xr-x
+file bb          # want "Mach-O universal binary"
+```
 
 > These binaries are ad-hoc signed by the linker, not notarised by Apple. That
 > is why the quarantine tag has to come off by hand. Do this only for binaries
