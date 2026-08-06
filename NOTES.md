@@ -51,9 +51,14 @@ here should depend on, or be depended on by, sibling repos.
 
 - Is a learning document (`.tex` → `aligned.pdf`) in scope, per the standing
   project protocol in `Projects/CLAUDE.md`? Not started; the protocol's
-  document rules (A*, B*) are not yet applicable.
+  document rules (A*, B*) are not yet applicable. Likewise the static-site
+  rule (W1). `README.md` and `docs/two-macs.md` currently carry the narrative.
 - No git remote configured, so nothing is pushed. Add one when there is a
   destination.
+- The real two-Mac run has never been executed — only one machine is
+  available here. The camera shim is verified against real hardware on one
+  side; the two-host path is verified in simulation. See "What is *not*
+  verified" below.
 
 ## Design
 
@@ -186,4 +191,71 @@ peer-to-peer USB between two Macs is not possible on an ordinary cable, and
 only one machine is available here, so the real two-laptop run stays a
 documented manual step.
 
-**In progress:** the build plan above, steps 1–9.
+**Done:** all nine build steps. `make test` is green from a clean build:
+`test_match`, `test_clock`, `test_proto`, `test_source`, `test_store`,
+`test_e2e`, and `apps_e2e.sh`. `make test-camera` passes on this machine's
+FaceTime HD camera.
+
+**Two corrections to the plan, both discovered while building:**
+
+1. **No exposure-duration term.** The design said `capture_ts` would be
+   PTS + ½ exposure. `AVCaptureDevice.exposureDuration` turns out to be
+   iOS-only — macOS has no public API for it, and the frame duration that *is*
+   available is the sensor's cadence, not the shutter time. The PTS is
+   therefore used unadjusted. This matters less than it sounds: the omitted
+   term is near-identical on two machines running the same exposure, so it
+   largely cancels in the MA−MB difference. The per-device residual does not
+   cancel, and that is what `--bias-us` absorbs. Documented at the call site
+   in `platform/source_avf.m` and in the README's calibration section.
+
+2. **Camera geometry needed a different mechanism.** `AVCaptureSessionPreset-`
+   `InputPriority` is also iOS-only. On macOS, attaching an input to a session
+   reconfigures the device to match the session preset, silently discarding an
+   `activeFormat` set beforehand. The shim asked for 640×480, received
+   1280×720, and dropped every frame on an internal size check — presenting
+   exactly like a dead camera. Fixed by driving geometry through a matching
+   session preset plus explicit `kCVPixelBufferWidth/HeightKey` in
+   `videoSettings`, and by making a geometry mismatch a reported error rather
+   than a silent discard.
+
+**Two bugs found by re-reading control paths, not by tests** (tests added
+for the first):
+
+- `fd_wait` returned `TIMEOUT` without polling when the budget was already
+  spent, so `timeout_ms == 0` meant "never ready". The follower's STOP peek
+  between frames could therefore never fire.
+- The follower consumed a mid-trial `BYE` and then sent `TRIAL_END` to a
+  conductor that had stopped listening, blocking until the socket dropped.
+
+**Verified at full scale** (synthetic cameras, real defaults: 500 frames per
+side, 640×480 NV12, 30 fps, two trials, injected 123.456 s clock offset,
+18 ppm skew, 11 ms sensor phase):
+
+- Clock model recovered the offset to within 9.5 µs and the skew as
+  17.955 ppm against 18 ppm injected.
+- Trial 0: 500 pairs, none within the 2 ms bar, mean |Δ| 10.83 ms — i.e. it
+  measured the injected phase.
+- Trial 1, armed with that phase subtracted: 500 pairs, **all 500** within
+  2 ms, mean |Δ| 76 µs, max 171 µs.
+- Slabs were exactly 500 × 460 800 bytes per side; the losing trial was
+  deleted as designed; `aligned-dump` read all 500 pairs back with zero
+  in-frame stamp mismatches.
+
+**Real-camera numbers** (this machine, `make test-camera`): 60/60 frames,
+33.355 ms mean interval against 33.333 nominal, and **30.9 ms mean delivery
+latency**. That last number is the justification for the whole project — it is
+how far a frame's arrival is from its capture, against a 33 ms frame period.
+
+### What is *not* verified
+
+- **The two-Mac run itself.** Never executed; no second machine here. The
+  transport is exercised over loopback TCP, not over a Thunderbolt bridge.
+- **Two real cameras together.** The AVFoundation shim is verified on one
+  camera on one machine. Whether two FaceTime cameras hold a stable relative
+  phase, and whether restarting a session actually re-seeds that phase, is the
+  central empirical assumption behind the retry loop and it is untested on
+  hardware. If sensors return to the same phase every time, more trials will
+  not help; this is called out in `docs/two-macs.md`.
+- **The calibration bias value.** The mechanism works and is tested; no real
+  strobe measurement has been made, so the correct per-machine constant is
+  unknown and defaults to zero.
