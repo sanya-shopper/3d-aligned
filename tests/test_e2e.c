@@ -33,7 +33,10 @@ static char tmpdir[512];
 
 static void tmp_setup(void)
 {
-    snprintf(tmpdir, sizeof(tmpdir), "build/test_e2e_XXXXXX");
+    /* The build tree lives outside the repo (CLAUDE.md T2); the Makefile
+       exports BUILD so the scratch dir follows it. */
+    snprintf(tmpdir, sizeof(tmpdir), "%s/test_e2e_XXXXXX",
+             getenv("BUILD") ? getenv("BUILD") : "build");
     if (!mkdtemp(tmpdir)) {
         fprintf(stderr, "cannot create temp dir\n");
         exit(1);

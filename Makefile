@@ -9,8 +9,11 @@
 
 CC      ?= cc
 AR      ?= ar
-BUILD   ?= build
-
+# Build output goes to the disposable tree (CLAUDE.md T2/T4).
+# BUILD_TARGET_PREFIX comes from ~/.zshenv.
+BUILD_TARGET_PREFIX ?= /Users/thv/Claude/Projects
+BUILD   ?= $(BUILD_TARGET_PREFIX)/buildoutput/3d-aligned
+export BUILD
 WARN     = -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wcast-qual \
            -Wstrict-prototypes -Wmissing-prototypes -Wno-unused-parameter
 CPPFLAGS = -Iinclude -Isrc -Iplatform -Iapps -D_POSIX_C_SOURCE=200809L
