@@ -91,23 +91,25 @@ a 33 ms frame period but is not nothing — it is why `--tight-us` defaults to
 
 ## 2. Get BB onto MB
 
-Only **MB** needs anything copied to it, and only two files. MA keeps every
+Only **MB** needs anything copied to it, and only three files. MA keeps every
 frame, so the follower is all the far side runs.
 
 Build them first, on MA:
 
 ```sh
 make dist
+BUILD=~/Claude/Projects/_buildoutput/3d-aligned   # where the Makefile puts binaries
 ```
 
-That produces, in `build/dist/`:
+That produces, in `$BUILD/dist/`:
 
 | File | Size | What it is |
 |------|------|------------|
 | `bb` | ~229 KB | the follower |
 | `camera_smoke` | ~228 KB | verifies MB's camera before you commit to a run |
+| `aligned-light` | ~50 KB | the screen-as-lamp: keeps the scene bright enough that the camera holds its rate |
 
-Those two files are the entire contents of `build/dist/` — nothing else in
+Those three files are the entire contents of `$BUILD/dist/` — nothing else in
 there to sort through when you open it in Finder.
 
 Both are **universal** (`arm64` + `x86_64`) and statically contain the whole
@@ -115,15 +117,15 @@ library — they link nothing but system frameworks, so there is no runtime, no
 dylib and no source tree to copy alongside them. Confirm with:
 
 ```sh
-lipo -archs build/dist/bb          # arm64 x86_64
-otool -L build/dist/bb             # only /usr/lib and /System/Library
+lipo -archs $BUILD/dist/bb          # arm64 x86_64
+otool -L $BUILD/dist/bb             # only /usr/lib and /System/Library
 ```
 
 You do **not** need `ba`, `aligned-dump`, the Makefile, or the source on MB.
 
 ### Copying by AirDrop
 
-1. In Finder, open `build/dist/`, select **both** `bb` and `camera_smoke`,
+1. In Finder, open `$BUILD/dist/`, select all three files,
    right-click → **Share** → **AirDrop**, and pick MB.
 2. Accept on MB. They land in `~/Downloads`.
 
@@ -171,8 +173,8 @@ On **MB**: System Settings → General → **Sharing** → turn on **Remote Logi
 Then from MA, using MB's address on the cable interface:
 
 ```sh
-scp build/dist/bb build/dist/camera_smoke  you@169.254.150.24:~/
-ssh you@169.254.150.24 'chmod +x ~/bb ~/camera_smoke'
+scp $BUILD/dist/bb $BUILD/dist/camera_smoke $BUILD/dist/aligned-light  you@169.254.150.24:~/
+ssh you@169.254.150.24 'chmod +x ~/bb ~/camera_smoke ~/aligned-light'
 ```
 
 Files copied by `scp` are **not** quarantined, so the `xattr` step is
@@ -258,7 +260,7 @@ Start **BA first**. It listens and waits.
 
 ```sh
 # On MA -- ask for a number of pairs and a time limit, not a trial count
-./build/ba --want 400 --time-budget-sec 300 --root ~/aligned-runs
+$BUILD/ba --want 400 --time-budget-sec 300 --root ~/aligned-runs
 ```
 
 `--want N` runs trials until the run has collected N pairs within `--tight-us`
@@ -301,7 +303,7 @@ MB_ADDR=169.254.150.24
 MA_ADDR=169.254.188.172
 
 ssh you@$MB_ADDR "~/bb --host $MA_ADDR --quiet" &
-./build/ba --frames 500 --trials 5 --root ~/aligned-runs
+$BUILD/ba --frames 500 --trials 5 --root ~/aligned-runs
 wait
 ```
 
@@ -335,8 +337,8 @@ run.
 Walk the pairs with:
 
 ```sh
-./build/aligned-dump --list <pairs-directory>
-./build/aligned-dump --extract 0 --out /tmp <pairs-directory>   # two PGM files
+$BUILD/aligned-dump --list <pairs-directory>
+$BUILD/aligned-dump --extract 0 --out /tmp <pairs-directory>   # two PGM files
 ```
 
 ## 6. Calibrate (optional, but do it before trusting the numbers)
@@ -361,7 +363,7 @@ To measure it:
 
 ```sh
 # On the machine whose frames are systematically late
-./build/bb --host ... --bias-us 4200
+$BUILD/bb --host ... --bias-us 4200
 ```
 
 `--bias-us` is subtracted from every capture timestamp on that machine, so a
@@ -384,7 +386,7 @@ AirDropped binary still carries its quarantine tag. On MB:
 executable bit did not survive the copy: `chmod +x ~/Downloads/bb`.
 
 **MB says "bad CPU type in executable".** The binary is not universal — that
-happens if you copied `build/bb` rather than `build/dist/bb`. Run `make dist`
+happens if you copied `$BUILD/bb` rather than `$BUILD/dist/bb`. Run `make dist`
 and copy from there; check with `lipo -archs`.
 
 **BB over ssh says `camera: unsupported`, but works fine from MB's own

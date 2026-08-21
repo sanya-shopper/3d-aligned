@@ -413,7 +413,10 @@ Updated after the first real two-Mac run, which did happen.
    `camera_smoke` on each and compare the achieved rate. This is the one thing
    blocking a good result.
 2. Re-run with a target rather than a trial count:
-   `./build/ba --want 400 --time-budget-sec 300`. Expect roughly 7-8 trials if
+   `$BUILD/ba --want 400 --time-budget-sec 300`. Expect roughly 7-8 trials if
    the ~12% tight yield persists, fewer if the rates now agree.
-3. `build/dist/` on MB is stale — `bb` and `camera_smoke` both changed. Re-copy
+3. `$BUILD/dist/` on MB is stale — `bb` and `camera_smoke` both changed. Re-copy
    before the next run.
+
+(Distilled for solo re-entry — exact commands, expected outcomes, and
+traps — in `RETURN.md`, 2026-08-21.)

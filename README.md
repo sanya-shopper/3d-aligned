@@ -95,7 +95,8 @@ depends on how far apart the two cameras drift, which you cannot know in
 advance. So the conductor takes a target and a time budget:
 
 ```sh
-./build/ba --want 400 --time-budget-sec 300
+BUILD=~/Claude/Projects/_buildoutput/3d-aligned   # where the Makefile puts binaries
+$BUILD/ba --want 400 --time-budget-sec 300
 ```
 
 It runs trials until the reservoir holds 400 pairs within `--tight-us`, the
@@ -144,6 +145,9 @@ make test       # the unattended suite
 make test-camera  # opens the real camera; prompts for access
 ```
 
+Everything is built into `~/Claude/Projects/_buildoutput/3d-aligned/`
+(the `$BUILD` in the command examples), never into the repo tree.
+
 `libaligned.a` is pure C99 + POSIX.1-2008. The Objective-C AVFoundation
 backend lives in `platform/source_avf.m` and is compiled into the binaries
 only, so the library itself stays portable.
@@ -158,10 +162,10 @@ The short version:
 
 ```sh
 # On MA
-./build/ba --frames 500 --trials 5
+$BUILD/ba --frames 500 --trials 5
 
 # On MB, using the bridge address BA printed
-./build/bb --host 169.254.x.y
+$BUILD/bb --host 169.254.x.y
 ```
 
 BA prints something like:
