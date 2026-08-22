@@ -133,7 +133,8 @@ and culling is a slot handed back rather than a file rewrite.
 `pairs/` is what BA reports and what you open with `aligned_reader`. Trial
 directories are working space and are deleted once their pairs have been
 offered to the reservoir; `--keep-all` retains them. Peak disk is the
-reservoir (`--keep`, default `--frames`) plus one trial.
+reservoir (`--keep`, default: the larger of `--frames` and `--want`) plus one
+trial.
 
 ## Building
 
@@ -171,12 +172,14 @@ $BUILD/bb --host 169.254.x.y
 BA prints something like:
 
 ```
-matched pairs directory : aligned-runs/run-1785992796-57464/trial-003
+matched pairs directory : aligned-runs/run-1785992796-57464/pairs
 matched pairs           : 487
   within 2000 us        : 412
 mean |delta|            : 743.2 us
 max  |delta|            : 15980.1 us
-best of                 : 5 trial(s)
+collected over          : 5 trial(s) in 96.8 s
+stopped because         : trial limit reached
+run directory           : aligned-runs/run-1785992796-57464
 ```
 
 ### A note on the cable

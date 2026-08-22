@@ -105,14 +105,14 @@ That produces, in `$BUILD/dist/`:
 
 | File | Size | What it is |
 |------|------|------------|
-| `bb` | ~229 KB | the follower |
-| `camera_smoke` | ~228 KB | verifies MB's camera before you commit to a run |
-| `aligned-light` | ~50 KB | the screen-as-lamp: keeps the scene bright enough that the camera holds its rate |
+| `bb` | ~269 KB | the follower |
+| `camera_smoke` | ~268 KB | verifies MB's camera before you commit to a run |
+| `aligned-light` | ~136 KB | the screen-as-lamp: keeps the scene bright enough that the camera holds its rate |
 
 Those three files are the entire contents of `$BUILD/dist/` — nothing else in
 there to sort through when you open it in Finder.
 
-Both are **universal** (`arm64` + `x86_64`) and statically contain the whole
+All three are **universal** (`arm64` + `x86_64`) and statically contain the whole
 library — they link nothing but system frameworks, so there is no runtime, no
 dylib and no source tree to copy alongside them. Confirm with:
 
@@ -139,7 +139,7 @@ cd ~/Downloads
 # "cannot be opened because the developer cannot be verified", and there is no
 # Open Anyway button for a CLI tool.  Strip it, and restore the executable
 # bit, which AirDrop does not reliably preserve:
-xattr -c bb camera_smoke && chmod +x bb camera_smoke
+xattr -c bb camera_smoke aligned-light && chmod +x bb camera_smoke aligned-light
 
 ./bb --help          # should print usage
 ```
@@ -319,12 +319,13 @@ will want to change one parameter and go again.
 BA finishes with:
 
 ```
-matched pairs directory : /Users/you/aligned-runs/run-1785992796-57464/trial-003
+matched pairs directory : /Users/you/aligned-runs/run-1785992796-57464/pairs
 matched pairs           : 487
   within 2000 us        : 412
 mean |delta|            : 743.2 us
 max  |delta|            : 15980.1 us
-best of                 : 5 trial(s)
+collected over          : 5 trial(s) in 96.8 s
+stopped because         : trial limit reached
 run directory           : /Users/you/aligned-runs/run-1785992796-57464
 ```
 

@@ -4,7 +4,7 @@
 #   make test       run the unattended test suite
 #   make test-camera  build and run the real-camera smoke test (prompts for
 #                   camera access; deliberately not part of `make test`)
-#   make dist     universal BB + camera_smoke to copy to the second Mac
+#   make dist     universal BB + camera_smoke + aligned-light for the second Mac
 #   make clean
 
 CC      ?= cc
@@ -123,10 +123,10 @@ $(BUILD)/camera_smoke: tests/camera_smoke.m platform/source_avf.m platform/sourc
 # because the failure mode otherwise is a "bad CPU type" error on a laptop you
 # have already walked across the room to.
 #
-# Only BB and the camera smoke test go here.  MA keeps the frames, so the
-# follower is all the far side needs.
+# Only BB, the camera smoke test and the aligned-light lamp go here.  MA
+# keeps the frames, so the follower is all the far side needs.
 #
-# Both get an ad-hoc signature with a stable identifier.  The signature buys
+# All three get an ad-hoc signature with a stable identifier.  The signature buys
 # no trust -- it is not notarised -- but a fixed identifier gives macOS's
 # privacy database something durable to hang a camera grant on, instead of a
 # name that changes with the path it happens to be sitting at.
