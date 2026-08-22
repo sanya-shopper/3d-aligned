@@ -50,7 +50,8 @@ State of the science (from NOTES.md, unchanged since the last session):
   (defaults to 0); sustained cable bandwidth (13.8 MB/s needed; 500
   frames/trial streamed fine but was never measured).
 
-This repo has NO git remote — commits stay local; nothing to push.
+Since 2026-08-22 this repo has a git remote: `origin` is
+github.com/sanya-shopper/3d-aligned, with `main` pushed there.
 
 ## 3. Rebuild and test (verified 2026-08-21)
 
@@ -150,8 +151,10 @@ per pair — eyeball that they really are the same instant).
 - **Camera permission on MB** hangs off the ad-hoc code-signature
   identifier, which is stable across re-copies — if macOS re-prompts or
   silently denies, see docs/two-macs.md on the privacy grant.
-- **No git remote here**: commit locally; there is nothing to push (its
-  sibling repos 3d-multiview and sensor-esp32 do have remotes).
+- **Remote added 2026-08-22**: `origin` is
+  github.com/sanya-shopper/3d-aligned — earlier notes saying "no
+  remote, nothing to push" predate it.  Push after committing.  (The
+  sibling repos 3d-multiview and sensor-esp32 have remotes too.)
 - **Replay ≠ live** for any cross-project comparison: quoting this
   project's numbers into `3d-multiview` discussions, note pairs here
   are capture-timestamp pairs over a wired bridge, not arrival pairs.

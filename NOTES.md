@@ -36,7 +36,7 @@ here should depend on, or be depended on by, sibling repos.
 
 | Date | Decision | Rationale |
 |------|----------|-----------|
-| 2026-08-06 | Fresh git repo initialized in `/Users/thv/Claude/Projects/aligned` | Requested at session start; work should be versioned from the first commit. |
+| 2026-08-06 | Fresh git repo initialized in `/Users/thv/Claude/Projects/aligned` (the directory has since been renamed `3d-aligned`) | Requested at session start; work should be versioned from the first commit. |
 | 2026-08-06 | Chat context tracked in `NOTES.md` at repo root | Keeps session context durable and reviewable in git history rather than living only in a conversation. |
 | 2026-08-06 | **Transport: TCP over whatever network interface the cable produces**, behind an `aligned_transport` vtable, with a `socketpair` backend for tests | A Mac-to-Mac USB-C cable surfaces as a network interface either way, so sockets are the natural API. **Corrected later the same day** — see the 2026-08-06 hardware finding below; the original rationale for this decision was wrong even though the decision itself was right. |
 | 2026-08-06 | Operator-facing interface hints key off a **self-assigned `169.254.x.y` address**, not the interface name | The NCM peer link appears as an ordinary `enN` with nothing in its name identifying it as the cable, so name matching (`bridge*`) missed the interface that actually worked. A self-assigned address is the real signature of two machines wired together with no DHCP between them. |
@@ -56,8 +56,9 @@ here should depend on, or be depended on by, sibling repos.
   project protocol in `Projects/CLAUDE.md`? Not started; the protocol's
   document rules (A*, B*) are not yet applicable. Likewise the static-site
   rule (W1). `README.md` and `docs/two-macs.md` currently carry the narrative.
-- No git remote configured, so nothing is pushed. Add one when there is a
-  destination.
+- ~~No git remote configured, so nothing is pushed.~~ Resolved 2026-08-22:
+  `origin` now points at github.com/sanya-shopper/3d-aligned and `main` is
+  pushed there.
 - **Why does this camera flip between exactly 29.98 and 23.12 fps?** Not
   explained. Lighting was ruled out as the sole cause; Reactions is enabled and
   untested as a factor. Less urgent now that the aggregate makes a rate
